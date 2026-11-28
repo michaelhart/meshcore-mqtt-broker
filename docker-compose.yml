@@ -30,12 +30,22 @@ services:
       - HTTP_REDIRECT_URL=${HTTP_REDIRECT_URL:-}
       - MQTT_MAX_PACKET_BYTES=${MQTT_MAX_PACKET_BYTES:-65536}
       - MQTT_SYS_INTERVAL_MS=${MQTT_SYS_INTERVAL_MS:-10000}
-      # Subscribe-Only & Peer Accounts (format: username:password:role:maxConnections)
-      # Role: 1=admin, 2=full_access, 3=limited (default), 4=peer. maxConnections: override count or default
+      # Subscribe-Only, Peer & Client Publisher Accounts (format: username:password:role:maxConnections)
+      # Role: 1=admin, 2=full_access, 3=limited (default), 4=peer, 5=client_publisher (CoreDrive). maxConnections: override count or default
       - SUBSCRIBER_MAX_CONNECTIONS_DEFAULT=${SUBSCRIBER_MAX_CONNECTIONS_DEFAULT:-2}
       - SUBSCRIBER_1=${SUBSCRIBER_1:-}
       - SUBSCRIBER_2=${SUBSCRIBER_2:-}
       - SUBSCRIBER_3=${SUBSCRIBER_3:-}
+      - SUBSCRIBER_4=${SUBSCRIBER_4:-}
+      # Optional CoreDrive / CoreScope Client Topics (meshcore/client/*)
+      - ENABLE_CLIENT_TOPICS=${ENABLE_CLIENT_TOPICS:-false}
+      - CLIENT_ALLOWED_PUBKEYS=${CLIENT_ALLOWED_PUBKEYS:-}
+      - CLIENT_RATE_LIMIT_BURST=${CLIENT_RATE_LIMIT_BURST:-150}
+      - CLIENT_RATE_LIMIT_PER_SEC=${CLIENT_RATE_LIMIT_PER_SEC:-5}
+      - CLIENT_MAX_CONNECTIONS_DEFAULT=${CLIENT_MAX_CONNECTIONS_DEFAULT:-50}
+      - CLIENT_MAX_CONNECTIONS_PER_IP=${CLIENT_MAX_CONNECTIONS_PER_IP:-5}
+      - CLIENT_ALLOW_LIMITED_SUBSCRIBERS=${CLIENT_ALLOW_LIMITED_SUBSCRIBERS:-false}
+      - PEER_FORWARD_CLIENT_TOPICS=${PEER_FORWARD_CLIENT_TOPICS:-false}
       # Optional Multi-Peer Interconnect (Origin-Only Forwarding)
       - PEER_PRIVATE_KEY=${PEER_PRIVATE_KEY:-}
       - AUTHORIZED_PEERS=${AUTHORIZED_PEERS:-}

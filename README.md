@@ -154,17 +154,18 @@ Format:
 SUBSCRIBER_N=username:password:role:maxConnections
 ```
 - **Sequential Numbering**: Accounts must be numbered sequentially starting at `SUBSCRIBER_1` without gaps (`SUBSCRIBER_1`, `SUBSCRIBER_2`, `SUBSCRIBER_3`, ...). The broker stops loading at the first missing index.
-- **`role`**: `1` (Admin), `2` (Full Access), `3` (Limited), or `4` (Peer). Defaults to `3` (Limited) if omitted or invalid.
-- **`maxConnections`**: Maximum concurrent connections allowed for this username. Specify a positive integer to override, or `D` / omit to use `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` (default: `2`).
+- **`role`**: `1` (Admin), `2` (Full Access), `3` (Limited), `4` (Peer), or `5` (Client Publisher for CoreDrive RX). Defaults to `3` (Limited) if omitted or invalid.
+- **`maxConnections`**: Maximum concurrent connections allowed for this username. Specify a positive integer to override, or `D` / omit to use `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` (default: `2`, or `CLIENT_MAX_CONNECTIONS_DEFAULT` = `50` for Role 5).
 
 #### Subscriber Roles & Permissions
 
 | Role | Access Level | Topic Access | Publish Permissions | Payload Filtering |
 | :--- | :--- | :--- | :--- | :--- |
 | **Role 1 (`admin`)** | Admin | All topics including `meshcore/#`, `/internal` (PII & trust state), `/serial/*`, and `$SYS/#` | Can publish empty retained messages (`retain: true`, 0-byte payload) to delete retained messages, publish to `meshcore/{IATA}/{PUBLIC_KEY}/serial/commands`, and publish bridge connection state notifications to `$SYS/broker/connection/#` | None (unfiltered) |
-| **Role 2 (`full_access`)** | Full Access | All public `meshcore/#` topics; blocked from `/internal`, `/serial/*`, and `$SYS/#` | Can publish bridge connection state notifications to `$SYS/broker/connection/#` (e.g., Mosquitto bridges); otherwise subscribe-only | None (unfiltered) |
-| **Role 3 (`limited`)** | Limited *(Default)* | All public `meshcore/#` topics; blocked from `/internal`, `/serial/*`, and `$SYS/#` | None (subscribe-only) | Sensitive fields stripped: `SNR`, `RSSI`, `score` removed from `/packets`; `stats`, `model`, `firmware_version` removed from `/status` |
-| **Role 4 (`peer`)** | Inbound Peer Broker | None (publish-only) | Can publish validated observer telemetry (`packets`, `status`, `neighbors`, `raw`) on `meshcore/{IATA}/{PUBLIC_KEY}/{subtopic}` | N/A |
+| **Role 2 (`full_access`)** | Full Access | All public `meshcore/#` topics (including `meshcore/client/*`); blocked from `/internal`, `/serial/*`, and `$SYS/#` | Can publish bridge connection state notifications to `$SYS/broker/connection/#` (e.g., Mosquitto bridges); otherwise subscribe-only | None (unfiltered) |
+| **Role 3 (`limited`)** | Limited *(Default)* | All public observer `meshcore/{IATA}/#` topics; blocked from `meshcore/client/*` (unless `CLIENT_ALLOW_LIMITED_SUBSCRIBERS=true`), `/internal`, `/serial/*`, and `$SYS/#` | None (subscribe-only) | Sensitive fields stripped: `SNR`, `RSSI`, `score` removed from `/packets`; `stats`, `model`, `firmware_version` removed from `/status` |
+| **Role 4 (`peer`)** | Inbound Peer Broker | None (publish-only) | Can publish validated observer telemetry (`packets`, `status`, `neighbors`, `raw`) on `meshcore/{IATA}/{PUBLIC_KEY}/{subtopic}` (and `meshcore/client/*` when `PEER_FORWARD_CLIENT_TOPICS=true`) | N/A |
+| **Role 5 (`client_publisher`)** | CoreDrive Mobile Client *(requires `ENABLE_CLIENT_TOPICS=true`)* | None (publish-only) | Can publish validated non-retained JSON to `meshcore/client/{clientId}/{packets,rf,regions,names,uplink}` where `clientId` is a 64-hex companion pubkey | N/A |
 
 ### 3. Multi-Peer Origin-Only Forwarding (Broker-to-Broker Interconnect)
 
@@ -237,6 +238,28 @@ Examples:
      - **Responses**: Publishers may publish to `meshcore/{IATA}/{PUBLIC_KEY}/serial/responses`. Unlike standard JSON subtopics, the payload must be a valid 3-part base64url-encoded JWT (`header.payload.signature`).
      - Both `/serial/*` subtopics are blocked from forwarding to non-admin subscribers (Roles 2 and 3).
 
+### 4. CoreDrive RX & CoreScope Client Topics (`meshcore/client/*`)
+
+When `ENABLE_CLIENT_TOPICS=true`, mobile MeshCore companions (such as **CoreDrive RX** feeding a **CoreScope** ingestor subscribed to `meshcore/#`) can publish to:
+
+```
+meshcore/client/{lowercase_64_hex_pubkey}/{subtopic}
+```
+
+Allowed subtopics: `packets`, `rf`, `regions`, `names`, `uplink`.
+
+#### Authentication Modes
+1. **Ed25519 JWT (`v1_{PUBLIC_KEY}`)**: Recommended when the client signs MQTT JWTs with the companion's Ed25519 key (cryptographically binds topic identity to the radio key with no shared secret).
+2. **Role 5 Shared Publish-Only Account (`SUBSCRIBER_N=coredrive-rx:password:5:50`)**: Compatible with stock CoreDrive RX (`config.json` `mqttUsername`/`mqttPassword` + `clientId` set to the companion's 64-hex pubkey).
+   - **Security Consideration**: Because stock CoreDrive RX serves `mqttPassword` in `config.json` to browsers/APKs, treat it as a shared deployment credential (protect `config.json` behind Cloudflare Access/reverse proxy auth when possible, or restrict keys via `CLIENT_ALLOWED_PUBKEYS`).
+   - Role 5 clients are strictly publish-only, bound to `meshcore/client/{clientId}/*`, capped per account and per IP (`CLIENT_MAX_CONNECTIONS_PER_IP`), and cannot access observer topics, `/internal`, `/serial/*`, or subscriptions.
+
+#### Security, Privacy & Rate-Limiting Controls
+- **Fail-Closed**: Disabled unless `ENABLE_CLIENT_TOPICS=true`.
+- **Schema Validation & Non-Retained**: Strips `retain: true` and validates per-subtopic JSON schemas (finite GPS coordinates, bounded hex `raw`, `uptime_secs`, 64-hex `target`, etc.) before forwarding to CoreScope.
+- **Burst-Tolerant Rate Limiting**: Uses a dedicated per-pubkey and per-IP token bucket (`CLIENT_RATE_LIMIT_BURST=150`, `CLIENT_RATE_LIMIT_PER_SEC=5`) that soft-drops excess without triggering 4-hour observer mutes or reconnect storms during offline IndexedDB queue drains.
+- **GPS Privacy & Region Isolation**: Blocked from Role 3 (`limited`) subscribers by default (`CLIENT_ALLOW_LIMITED_SUBSCRIBERS=false`), kept local-only by default (`PEER_FORWARD_CLIENT_TOPICS=false`), and never pollutes `$SYS/broker/regions` or `ALLOWED_REGIONS`.
+
 ---
 
 ## `$SYS/broker/#` Telemetry (MQTT Explorer & Admin Monitoring)
@@ -267,6 +290,7 @@ This hybrid layout is optimized for **MQTT Explorer**:
 | `$SYS/broker/clients/connected` | Number | Currently connected clients |
 | `$SYS/broker/clients/maximum` | Number | Peak concurrent connected clients since startup |
 | `$SYS/broker/clients/publishers` | Number | Currently connected MeshCore publishers |
+| `$SYS/broker/clients/client_publishers` | Number | Currently connected Role 5 CoreDrive client publishers |
 | `$SYS/broker/clients/peers` | Number | Currently connected inbound peer brokers |
 | `$SYS/broker/clients/subscribers` | Number | Currently connected subscribers |
 | `$SYS/broker/peers` | JSON | Full inbound & outbound peer snapshot (`publicKey`, `inbound`, `outboundTotals`, and per-peer details) |
@@ -304,7 +328,7 @@ This hybrid layout is optimized for **MQTT Explorer**:
 | `$SYS/broker/traffic/rate/messages_per_sec_5m` | Number | Rolling 5-minute message rate (`msg/s`) |
 | `$SYS/broker/traffic/rate/bytes_per_sec_1m` | Number | Rolling 1-minute throughput (`bytes/s`) |
 | `$SYS/broker/traffic/rate/bytes_per_sec_5m` | Number | Rolling 5-minute throughput (`bytes/s`) |
-| `$SYS/broker/traffic/by_subtopic/*` | Number | Individual counters for `packets`, `status`, `serial_commands`, `serial_responses`, and `internal` |
+| `$SYS/broker/traffic/by_subtopic/*` | Number | Individual counters for `packets`, `status`, `serial_commands`, `serial_responses`, `internal`, and `client_{packets,rf,regions,names,uplink}` |
 | `$SYS/broker/traffic/stale_status_filtered` | Number | Out-of-order `/status` (LWT race) messages blocked |
 | `$SYS/broker/traffic/duplicates_filtered` | Number | Cross-path duplicate packets filtered across peer/dual-connected paths |
 | `$SYS/broker/traffic/peer_rate_limited` | Number | Inbound peer packets dropped due to exceeding `PEER_RATE_LIMIT_PER_SEC` |
@@ -382,7 +406,15 @@ cp .env.example .env
 | Variable | Required in `.env` | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `SUBSCRIBER_MAX_CONNECTIONS_DEFAULT` | **Yes** | `2` | Default max concurrent connections per subscriber username |
-| `SUBSCRIBER_1`, `SUBSCRIBER_2`, ... | No | — | Sequential accounts in format `username:password:role:maxConnections` (`role`: `1`=Admin, `2`=Full, `3`=Limited, `4`=Peer) |
+| `SUBSCRIBER_1`, `SUBSCRIBER_2`, ... | No | — | Sequential accounts in format `username:password:role:maxConnections` (`role`: `1`=Admin, `2`=Full, `3`=Limited, `4`=Peer, `5`=Client Publisher) |
+| `ENABLE_CLIENT_TOPICS` | No | `false` | Enable `meshcore/client/{PUBLIC_KEY}/{packets,rf,regions,names,uplink}` ingestion for CoreDrive RX / CoreScope |
+| `CLIENT_ALLOWED_PUBKEYS` | No | `""` | Optional comma-separated 64-hex companion public keys permitted to publish to `meshcore/client/*` |
+| `CLIENT_RATE_LIMIT_BURST` | No | `150` | Burst capacity per companion pubkey (`3x` per IP) for offline queue drains |
+| `CLIENT_RATE_LIMIT_PER_SEC` | No | `5` | Sustained message refill rate per companion pubkey (`3x` per IP) |
+| `CLIENT_MAX_CONNECTIONS_DEFAULT` | No | `50` | Default max concurrent connections for Role 5 `client_publisher` accounts |
+| `CLIENT_MAX_CONNECTIONS_PER_IP` | No | `5` | Maximum concurrent Role 5 `client_publisher` connections allowed per client IP |
+| `CLIENT_ALLOW_LIMITED_SUBSCRIBERS` | No | `false` | Allow Role 3 (`limited`) subscribers to receive `meshcore/client/*` mobile GPS telemetry |
+| `PEER_FORWARD_CLIENT_TOPICS` | No | `false` | Forward `meshcore/client/*` topics across outbound/inbound peer broker interconnects |
 | `PEER_PRIVATE_KEY` | No | `""` | Optional 64-char or 128-char hex Ed25519 private key for outbound peer JWT signing (auto-generated on startup in `/data/peer-identity.json` and exposed in the startup banner + `$SYS/broker/public_key` if omitted) |
 | `AUTHORIZED_PEERS` | No | `""` | Comma-separated 64-char hex Ed25519 public keys of inbound peer brokers authorized to publish |
 | `PEER_1`, `PEER_2`, ... | No | — | Outbound peer targets (with or without explicit port; supports `\|` or `:` delimiters): `ws(s)://host[:port]\|targetAudience` (Ed25519 JWT) or `ws(s)://host[:port]\|username\|password` (Role 4) |

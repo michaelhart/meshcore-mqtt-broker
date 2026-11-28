@@ -3,6 +3,7 @@ import mqttPacket from 'mqtt-packet';
 import crypto from 'crypto';
 import { PeerConfig, PeerTarget } from './config.js';
 import { PeerKeyPair, createPeerJwt } from './peer-crypto.js';
+import { isClientTopic, validateClientTopic, validateClientPayload } from './client-topic.js';
 
 export interface QueueItem {
   topic: string;
@@ -18,6 +19,7 @@ export interface OutboundPeerSubtopicCounts {
   status: number;
   neighbors: number;
   raw: number;
+  client: number;
 }
 
 export interface OutboundPeerStats {
@@ -84,10 +86,14 @@ const CONNACK_TIMEOUT_MS = 10000;
 // Cooldown when upstream explicitly refuses authentication
 const AUTH_REFUSED_BACKOFF_MS = 300000;
 
-// Validate if topic matches meshcore/{IATA}/{PUBLIC_KEY}/{subtopic} where subtopic is allowed
-export function isForwardableTopic(topic: string): boolean {
+// Validate if topic matches meshcore/{IATA}/{PUBLIC_KEY}/{subtopic} or (when enabled) meshcore/client/{PUBLIC_KEY}/{subtopic}
+export function isForwardableTopic(topic: string, allowClientTopics: boolean = false): boolean {
   if (!topic || !topic.startsWith('meshcore/')) {
     return false;
+  }
+
+  if (isClientTopic(topic)) {
+    return allowClientTopics && validateClientTopic(topic).valid;
   }
 
   const parts = topic.split('/').map(part => part.trim());
@@ -107,6 +113,7 @@ export function isForwardableTopic(topic: string): boolean {
 export interface PeerValidationResult {
   valid: boolean;
   error?: string;
+  isClientTopic?: boolean;
   normalizedTopic?: string;
   originId?: string;
   normalizedLocation?: string;
@@ -118,10 +125,39 @@ export interface PeerValidationResult {
 export function validatePeerPacket(
   topic: string,
   payload: Buffer | string,
-  isValidIata: (code: string) => boolean = () => true
+  isValidIata: (code: string) => boolean = () => true,
+  options?: { allowClientTopics?: boolean; maxRawPacketBytes?: number }
 ): PeerValidationResult {
   if (!topic || !topic.startsWith('meshcore/')) {
     return { valid: false, error: 'Peer publish must start with meshcore/' };
+  }
+
+  if (isClientTopic(topic)) {
+    if (!options?.allowClientTopics) {
+      return { valid: false, error: 'Peer forwarding of meshcore/client/* topics is disabled' };
+    }
+    const topicRes = validateClientTopic(topic);
+    if (!topicRes.valid) {
+      return { valid: false, error: topicRes.error };
+    }
+    const payloadRes = validateClientPayload(
+      topicRes.subtopic!,
+      payload,
+      topicRes.normalizedPubkey!,
+      options.maxRawPacketBytes ?? 255
+    );
+    if (!payloadRes.valid) {
+      return { valid: false, error: payloadRes.error };
+    }
+    return {
+      valid: true,
+      isClientTopic: true,
+      normalizedTopic: topicRes.normalizedTopic,
+      originId: topicRes.normalizedPubkey!.toUpperCase(),
+      normalizedLocation: 'client',
+      subtopic: topicRes.subtopic,
+      parsedMessage: payloadRes.parsedMessage,
+    };
   }
 
   const topicParts = topic.split('/').map(part => part.trim());
@@ -191,6 +227,7 @@ export class PeerBridgeManager {
   private identity?: PeerKeyPair;
   private shuttingDown: boolean = false;
   private debugLog: boolean;
+  private forwardClientTopics: boolean;
 
   constructor(config: PeerConfig, identity?: PeerKeyPair, debugLog: boolean = false) {
     this.maxQueueSize = config.maxQueueSize || 5000;
@@ -199,6 +236,7 @@ export class PeerBridgeManager {
     this.peerRateLimitPerSec = config.peerRateLimitPerSec || 500;
     this.identity = identity;
     this.debugLog = debugLog;
+    this.forwardClientTopics = Boolean(config.forwardClientTopics);
 
     if (!config.peers || config.peers.length === 0) {
       console.log('[PEER_BRIDGE] No outbound peer brokers configured');
@@ -220,7 +258,7 @@ export class PeerBridgeManager {
         queuedBytes: 0,
         totalForwarded: 0,
         totalBytesForwarded: 0,
-        forwardedBySubtopic: { packets: 0, status: 0, neighbors: 0, raw: 0 },
+        forwardedBySubtopic: { packets: 0, status: 0, neighbors: 0, raw: 0, client: 0 },
         totalDropped: 0,
         coalescedStatus: 0,
         totalConnections: 0,
@@ -609,7 +647,8 @@ export class PeerBridgeManager {
       } else {
         peerState.totalForwarded++;
         peerState.totalBytesForwarded += payloadBuffer.length;
-        if (topic.endsWith('/packets')) peerState.forwardedBySubtopic.packets++;
+        if (isClientTopic(topic)) peerState.forwardedBySubtopic.client++;
+        else if (topic.endsWith('/packets')) peerState.forwardedBySubtopic.packets++;
         else if (topic.endsWith('/status')) peerState.forwardedBySubtopic.status++;
         else if (topic.endsWith('/neighbors')) peerState.forwardedBySubtopic.neighbors++;
         else if (topic.endsWith('/raw')) peerState.forwardedBySubtopic.raw++;
@@ -625,7 +664,7 @@ export class PeerBridgeManager {
       return;
     }
 
-    if (!isForwardableTopic(packet.topic)) {
+    if (!isForwardableTopic(packet.topic, this.forwardClientTopics)) {
       return;
     }
 
