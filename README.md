@@ -31,7 +31,7 @@ const password = await createAuthToken(
     publicKey: publicKey,
     aud: 'mqtt.yourdomain.com', // Must match AUTH_EXPECTED_AUDIENCE in .env
     iat: Math.floor(Date.now() / 1000),
-    exp: Math.floor(Date.now() / 1000) + 3600 // 1 hour. Required, at most 7 days away
+    exp: Math.floor(Date.now() / 1000) + 3600 // 1 hour. Required, at most 7 days after iat
   },
   privateKey,
   publicKey
