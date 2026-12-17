@@ -1,0 +1,3 @@
+# Run node directly, so the container's stop signal reaches the broker and it can save its state
+[start]
+cmd = "node dist/server.js"

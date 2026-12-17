@@ -31,8 +31,7 @@ const password = await createAuthToken(
     publicKey: publicKey,
     aud: 'mqtt.yourdomain.com', // Must match AUTH_EXPECTED_AUDIENCE in .env
     iat: Math.floor(Date.now() / 1000),
-    // Optional: add expiration
-    // exp: Math.floor(Date.now() / 1000) + 3600 // 1 hour
+    exp: Math.floor(Date.now() / 1000) + 3600 // 1 hour. Required, at most 7 days away
   },
   privateKey,
   publicKey
@@ -77,6 +76,10 @@ SUBSCRIBER_3=monitor:yet-another-password:3
 - **Role 1 (Admin)**: Full access including `/internal` topics (contains PII), `$SYS/*` system topics, and ability to delete retained messages
 - **Role 2 (Full Access)**: Access to all public topics with no data filtering, cannot access `/internal` or `$SYS/*`
 - **Role 3 (Limited)**: Access to public topics only with sensitive data filtered (SNR, RSSI, score, stats, model, firmware_version removed from messages)
+
+**Sessions**: The broker carries a live feed. Every session is a clean session, so nothing is queued for clients that are disconnected. A subscriber that falls more than 32 MB behind is disconnected.
+
+**Logging**: The broker logs logins, disconnects, refusals and a `[STATS]` line every minute. Set `LOG_LEVEL=debug` to also log every message.
 
 ## Installation
 
@@ -150,14 +153,15 @@ Publishers can only publish to topics with the following format:
 Examples:
 - `meshcore/SEA/7E7662676F7F0850A8A355BAAFBFC1EB7B4174C340442D7D7161C9474A2C9400/packets`
 - `meshcore/SEA/7E7662676F7F0850A8A355BAAFBFC1EB7B4174C340442D7D7161C9474A2C9400/status`
-- `meshcore/PDX/7E7662676F7F0850A8A355BAAFBFC1EB7B4174C340442D7D7161C9474A2C9400/internal` (ADMIN-only - contains PII)
 
 Where:
 - `{IATA_CODE}` must be a valid 3-letter IATA airport code (e.g., SEA, PDX, BOS) or `test` for testing
 - `{PUBLIC_KEY}` must be the full 64-character hex public key (matching your authenticated public key)
-- `{subtopic}` can be any subtopic name (e.g., `packets`, `status`, `internal`)
+- `{subtopic}` can be any subtopic name (e.g., `packets`, `status`) except `internal` and `serial/commands`
 
-**Important**: The `/internal` subtopic is ADMIN-only and contains PII (Personally Identifiable Information) from JWT payloads. Only subscribers with role 1 (admin) can access these topics.
+**Important**: The broker itself publishes `meshcore/{IATA_CODE}/{PUBLIC_KEY}/internal`, when a publisher starts sending and then at most once a minute. It is ADMIN-only and contains PII (Personally Identifiable Information) from JWT payloads. Only subscribers with role 1 (admin) can access these topics.
+
+Messages from publishers are never retained.
 
 All published messages must be valid JSON and contain an `origin_id` field matching your authenticated public key. In the future, this requirement and the origin_id field may be removed, as they are a part of the MQTT session. For now, this is largely for backwards compatibility.
 

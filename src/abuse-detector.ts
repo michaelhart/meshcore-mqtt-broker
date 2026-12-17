@@ -1,5 +1,7 @@
-import { createHash } from 'crypto';
+import { hash } from 'node:crypto';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import Database from 'better-sqlite3';
+import { debug } from './log.js';
 
 // Cap the per-client anomaly log. Without a bound, chronically noisy clients
 // accumulate multi-MB logs that the synchronous 5-minute save cycle must
@@ -7,11 +9,21 @@ import Database from 'better-sqlite3';
 // keepalives. anomalyCount (a counter) still tracks the lifetime total.
 const MAX_STORED_ANOMALIES = 100;
 
-// Peak-rate tracking window. Only the last 10s (current rate) and last hour
-// (peak decay) are ever read, so anything past an hour is dead weight.
-const RATE_WINDOW_MS = 3600000;
-// Defensive bound on the per-client timestamp array (10 pkt/s for a full hour)
-const MAX_RATE_WINDOW_ENTRIES = 36000;
+// The peak rate is measured over 10 seconds and resets after a quiet hour.
+// Only the timestamps inside the 10 seconds are kept.
+const RATE_SAMPLE_MS = 10000;
+const PEAK_RATE_RESET_MS = 3600000;
+// Defensive bound on the per-client timestamp array
+const MAX_RATE_SAMPLES = 10000;
+
+// Most clients to track at once. Beyond this the longest idle ones make room.
+const MAX_TRACKED_CLIENTS = 50000;
+
+// Rows written per transaction, so a save never holds the event loop for long
+const SAVE_BATCH_SIZE = 100;
+
+// With enforcement off, how often to log that a client would have been muted
+const WOULD_MUTE_LOG_INTERVAL_MS = 3600000;
 
 // ============================================================================
 // Type Definitions
@@ -35,6 +47,7 @@ export interface ClientTrustState {
   status: 'allowed' | 'muted' | 'would_mute';
   mutedAt?: number;
   muteReason?: string;
+  wouldMuteLoggedAt?: number;   // Not persisted
   
   // Rate limiting (leaky bucket)
   tokenBucket: {
@@ -215,6 +228,10 @@ export class AbuseDetector {
   private clients: Map<string, ClientTrustState> = new Map();
   private db: Database.Database;
   private persistenceInterval?: NodeJS.Timeout;
+  // Clients whose state changed since the last save
+  private unsaved = new Set<string>();
+  private saving = false;
+  private writeAheadLog = false;
   
   // Global stats
   private stats = {
@@ -223,7 +240,7 @@ export class AbuseDetector {
     totalPacketsSilenced: 0,
   };
 
-  constructor(config: AbuseConfig) {
+  constructor(config: AbuseConfig, private readonly onEvict: (publicKey: string) => void = () => {}) {
     this.config = config;
     
     // Initialize SQLite database
@@ -233,13 +250,30 @@ export class AbuseDetector {
     
     // Start periodic persistence
     this.persistenceInterval = setInterval(() => {
-      this.saveToDatabase();
+      this.saveToDatabase().catch(error => {
+        console.error('[ABUSE] Failed to save trust states:', error);
+      });
     }, config.persistenceIntervalMs);
     
     console.log(`[ABUSE] Initialized with persistence at: ${config.persistencePath}`);
   }
 
+  // Write-ahead logging turns a save into sequential writes. Switching to it fails while
+  // another process has the file open, as during a deploy, so each save tries again.
+  private enableWriteAheadLog(): void {
+    if (this.writeAheadLog) return;
+    try {
+      this.writeAheadLog = this.db.pragma('journal_mode = WAL', { simple: true }) === 'wal';
+    } catch {
+      // Still in use elsewhere
+    }
+  }
+
   private initDatabase(): void {
+    this.db.pragma('busy_timeout = 5000');
+    this.enableWriteAheadLog();
+    this.db.pragma('synchronous = NORMAL');
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS trust_states (
         public_key TEXT PRIMARY KEY,
@@ -251,6 +285,17 @@ export class AbuseDetector {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_updated_at ON trust_states(updated_at)
     `);
+
+    // SQLite keeps freed pages in the file. Give them back once they are most of it.
+    const pages = this.db.pragma('page_count', { simple: true }) as number;
+    const freePages = this.db.pragma('freelist_count', { simple: true }) as number;
+    if (pages > 5000 && freePages > pages / 2) {
+      try {
+        this.db.exec('VACUUM');
+      } catch (error) {
+        console.error('[ABUSE] Could not compact the database:', error);
+      }
+    }
   }
 
   private loadFromDatabase(): void {
@@ -278,43 +323,76 @@ export class AbuseDetector {
     console.log(`[ABUSE] Loaded ${loaded} trust states from database`);
   }
 
-  private saveToDatabase(): void {
+  private evict(publicKey: string): void {
+    this.clients.delete(publicKey);
+    this.unsaved.delete(publicKey);
+    this.onEvict(publicKey);
+  }
+
+  private evictIdleClients(cutoff: number): number {
+    let evicted = 0;
+    for (const [publicKey, state] of this.clients) {
+      if (state.lastPacketAt < cutoff) {
+        this.evict(publicKey);
+        evicted++;
+      }
+    }
+    return evicted;
+  }
+
+  private evictLeastRecent(count: number): void {
+    const oldest = [...this.clients.values()].sort((a, b) => a.lastPacketAt - b.lastPacketAt).slice(0, count);
+    const remove = this.db.prepare('DELETE FROM trust_states WHERE public_key = ?');
+    this.db.transaction(() => {
+      for (const { publicKey } of oldest) {
+        this.evict(publicKey);
+        remove.run(publicKey);
+      }
+    })();
+    console.log(`[ABUSE] Tracking ${MAX_TRACKED_CLIENTS} clients, forgot the ${oldest.length} longest idle`);
+  }
+
+  private saveRows(publicKeys: string[]): void {
     const stmt = this.db.prepare(`
       INSERT OR REPLACE INTO trust_states (public_key, state_json, updated_at)
       VALUES (?, ?, ?)
     `);
-
-    const del = this.db.prepare('DELETE FROM trust_states WHERE public_key = ?');
-    const now = Date.now();
-    const cutoff = now - this.config.stateRetentionMs;
-    let saved = 0;
-    let evicted = 0;
-
-    for (const [publicKey, state] of this.clients.entries()) {
-      // Evict clients idle beyond the retention window from memory and disk so the store stays
-      // bounded by active clients rather than every client ever seen.
-      if (state.lastPacketAt < cutoff) {
-        this.clients.delete(publicKey);
-        del.run(publicKey);
-        evicted++;
-        continue;
-      }
-      try {
-        const serialized = this.serializeTrustState(state);
+    this.db.transaction(() => {
+      for (const publicKey of publicKeys) {
+        const state = this.clients.get(publicKey);
+        if (!state) continue;
         // Persist the client's real last-activity time as updated_at so retention (load filter
         // and the delete below) is driven by activity, not by when the row was last written.
-        stmt.run(publicKey, JSON.stringify(serialized), state.lastPacketAt);
-        saved++;
-      } catch (error) {
-        console.error(`[ABUSE] Failed to save trust state for ${publicKey}:`, error);
+        stmt.run(publicKey, JSON.stringify(this.serializeTrustState(state)), state.lastPacketAt);
       }
-    }
+    })();
+  }
 
-    // Sweep any orphaned rows for clients not currently tracked in memory (bounds disk).
-    this.db.prepare('DELETE FROM trust_states WHERE updated_at < ?').run(cutoff);
+  // Evict clients idle beyond the retention window from memory and disk so the store stays
+  // bounded by active clients rather than every client ever seen, then write what changed.
+  private async saveToDatabase(): Promise<void> {
+    if (this.saving) return;
+    this.saving = true;
+    try {
+      this.enableWriteAheadLog();
+      const cutoff = Date.now() - this.config.stateRetentionMs;
+      const evicted = this.evictIdleClients(cutoff);
+      this.db.prepare('DELETE FROM trust_states WHERE updated_at < ?').run(cutoff);
 
-    if (saved > 0 || evicted > 0) {
-      console.log(`[ABUSE] Saved ${saved} trust states to database (evicted ${evicted} stale)`);
+      const publicKeys = [...this.unsaved];
+      for (let i = 0; i < publicKeys.length; i += SAVE_BATCH_SIZE) {
+        const batch = publicKeys.slice(i, i + SAVE_BATCH_SIZE);
+        this.saveRows(batch);
+        batch.forEach(publicKey => this.unsaved.delete(publicKey));
+        await nextTurn();
+        if (!this.db.open) return; // Shut down meanwhile, which saved the rest
+      }
+
+      if (publicKeys.length > 0 || evicted > 0) {
+        console.log(`[ABUSE] Saved ${publicKeys.length} trust states to database (evicted ${evicted} stale)`);
+      }
+    } finally {
+      this.saving = false;
     }
   }
 
@@ -328,7 +406,7 @@ export class AbuseDetector {
       mutedAt: state.mutedAt,
       muteReason: state.muteReason,
       tokenBucket: state.tokenBucket,
-      recentPacketHashes: state.recentPacketHashes,
+      recentPacketHashes: [], // Only useful for a few minutes, so not worth writing
       duplicateCount: state.duplicateCount,
       duplicateRateWindow: state.duplicateRateWindow,
       totalPacketsReceived: state.totalPacketsReceived,
@@ -370,23 +448,21 @@ export class AbuseDetector {
       state.peakRateWindow = {
         version: 2,
         packets: [],
-        windowMs: RATE_WINDOW_MS,
+        windowMs: RATE_SAMPLE_MS,
       };
       state.peakRateObserved = 0; // Reset bad old values
     }
 
-    // v1 -> v2: shrink the rate window from 24h to 1h. Rate checks only ever
-    // read the last 10s (current rate) and last hour (peak decay), but the 24h
-    // window stored a timestamp per packet - the bulk of the persisted state.
-    if (state.peakRateWindow.version < 2) {
-      const cutoff = Date.now() - RATE_WINDOW_MS;
-      state.peakRateWindow.packets = state.peakRateWindow.packets.filter(
-        (timestamp: number) => timestamp > cutoff
-      );
-      state.peakRateWindow.windowMs = RATE_WINDOW_MS;
-      state.peakRateWindow.version = 2;
+    // Older versions stored up to an hour or more of timestamps and packet hashes,
+    // which was most of the persisted state. Drop them and write the row back.
+    if (state.peakRateWindow.packets.length > 0 || state.recentPacketHashes.length > 0) {
+      state.peakRateWindow.packets = [];
+      state.recentPacketHashes = [];
+      this.unsaved.add(state.publicKey);
     }
-    
+    state.peakRateWindow.version = 2;
+    state.peakRateWindow.windowMs = RATE_SAMPLE_MS;
+
     // Reset clock tracking if version is old or missing
     if (!state.clockTracking.version || state.clockTracking.version < 1) {
       state.clockTracking = {
@@ -408,12 +484,16 @@ export class AbuseDetector {
 
   public shutdown(): void {
     console.log('[ABUSE] Shutting down, saving final state...');
-    this.saveToDatabase();
-    
     if (this.persistenceInterval) {
       clearInterval(this.persistenceInterval);
     }
-    
+
+    try {
+      this.saveRows([...this.unsaved]);
+      this.unsaved.clear();
+    } catch (error) {
+      console.error('[ABUSE] Failed to save trust states:', error);
+    }
     this.db.close();
     console.log('[ABUSE] Shutdown complete');
   }
@@ -422,18 +502,21 @@ export class AbuseDetector {
   // Client Management
   // ============================================================================
 
-  public initializeClient(publicKey: string, username: string, clientIP?: string): void {
-    if (this.clients.has(publicKey)) {
-      const existing = this.clients.get(publicKey)!;
-      console.log(`[ABUSE] [${publicKey.substring(0, 8)}] Client reconnected (status: ${existing.status})`);
-      existing.connectedAt = Date.now();
-      
-      // Update IP tracking
-      if (clientIP) {
-        this.recordIP(existing, clientIP);
-      }
-      
-      return;
+  /** Record a new connection of a client that is already tracked */
+  public recordConnection(publicKey: string, clientIP?: string): void {
+    const existing = this.clients.get(publicKey);
+    if (!existing) return;
+    existing.connectedAt = Date.now();
+    if (clientIP) {
+      this.recordIP(existing, clientIP);
+    }
+    this.unsaved.add(publicKey);
+  }
+
+  /** Start tracking a client */
+  public initializeClient(publicKey: string, username: string, clientIP?: string): ClientTrustState {
+    if (this.clients.size >= MAX_TRACKED_CLIENTS) {
+      this.evictLeastRecent(MAX_TRACKED_CLIENTS / 20);
     }
 
     const state: ClientTrustState = {
@@ -475,7 +558,7 @@ export class AbuseDetector {
       peakRateWindow: {
         version: 2,
         packets: [],
-        windowMs: RATE_WINDOW_MS,
+        windowMs: RATE_SAMPLE_MS,
       },
     };
 
@@ -487,7 +570,12 @@ export class AbuseDetector {
       this.recordIP(state, clientIP);
     }
     
-    console.log(`[ABUSE] [${publicKey.substring(0, 8)}] Initialized trust tracking`);
+    debug(() => `[ABUSE] [${publicKey.substring(0, 8)}] Initialized trust tracking`);
+    return state;
+  }
+
+  public get trackedClients(): number {
+    return this.clients.size;
   }
 
   private recordIP(state: ClientTrustState, ip: string): void {
@@ -536,88 +624,58 @@ export class AbuseDetector {
   // Packet Processing
   // ============================================================================
 
-  public recordPacket(client: any, packet: any): boolean {
-    const publicKey = client.publicKey;
-    const state = this.clients.get(publicKey);
-    
-    if (!state) {
-      console.error(`[ABUSE] No trust state for ${publicKey}`);
-      return false;
-    }
-
+  /** @param message the parsed JSON of `payload` */
+  public recordPacket(state: ClientTrustState, payload: Buffer, message: any): boolean {
+    const publicKey = state.publicKey;
     const now = Date.now();
+    const quietMs = now - state.lastPacketAt;
     state.totalPacketsReceived++;
     state.lastPacketAt = now;
+    this.unsaved.add(publicKey);
 
     // Update average packet size
-    const payloadSize = packet.payload.length;
+    const payloadSize = payload.length;
     if (state.avgPacketSize === 0) {
       state.avgPacketSize = payloadSize;
     } else {
       state.avgPacketSize = state.avgPacketSize * 0.9 + payloadSize * 0.1;
     }
     
-    // Track packet rate over 24h window
-    state.peakRateWindow.packets.push(now);
+    // Current rate (packets in the last 10 seconds). Timestamps are in order.
+    const samples = state.peakRateWindow.packets;
+    samples.push(now);
+    let expired = 0;
+    while (samples[expired] <= now - RATE_SAMPLE_MS) expired++;
+    expired = Math.max(expired, samples.length - MAX_RATE_SAMPLES);
+    if (expired > 0) samples.splice(0, expired);
+    const currentRate = samples.length / (RATE_SAMPLE_MS / 1000); // packets per second
     
-    // Clean old packets outside the window
-    const windowStart = now - state.peakRateWindow.windowMs;
-    state.peakRateWindow.packets = state.peakRateWindow.packets.filter(
-      (timestamp: number) => timestamp > windowStart
-    );
-    if (state.peakRateWindow.packets.length > MAX_RATE_WINDOW_ENTRIES) {
-      state.peakRateWindow.packets = state.peakRateWindow.packets.slice(-MAX_RATE_WINDOW_ENTRIES);
-    }
-    
-    // Calculate current rate (packets in last 10 seconds)
-    const tenSecondsAgo = now - 10000;
-    const recentPackets = state.peakRateWindow.packets.filter(
-      (timestamp: number) => timestamp > tenSecondsAgo
-    );
-    const currentRate = recentPackets.length / 10; // packets per second
-    
-    // Update peak if current rate is higher
-    if (currentRate > state.peakRateObserved) {
+    // Let the peak decay after an hour without packets
+    if (quietMs > PEAK_RATE_RESET_MS || currentRate > state.peakRateObserved) {
       state.peakRateObserved = currentRate;
-    }
-    
-    // Reset peak if no packets in last hour (allows peak to decay)
-    const oneHourAgo = now - 3600000;
-    const packetsInLastHour = state.peakRateWindow.packets.filter(
-      (timestamp: number) => timestamp > oneHourAgo
-    );
-    if (packetsInLastHour.length === 0) {
-      state.peakRateObserved = 0;
     }
 
     // Check packet size based on raw LoRa packet data
-    try {
-      const message = JSON.parse(packet.payload.toString('utf-8'));
-      if (message.raw) {
-        // raw is hex string, so divide by 2 to get actual byte size
-        const rawByteSize = message.raw.length / 2;
-        
-        // LoRa max packet size is ~255 bytes, anything beyond is suspicious
-        if (rawByteSize > this.config.maxPacketSize) {
-          console.log(`[ABUSE] [${publicKey.substring(0, 8)}] Anomalous raw packet size: ${rawByteSize} bytes (hex: ${message.raw.length} chars)`);
-          this.recordAnomaly(state, 'packet_size', `Raw packet size ${rawByteSize} bytes exceeds limit ${this.config.maxPacketSize}`);
-        }
+    if (typeof message.raw === 'string') {
+      // raw is hex string, so divide by 2 to get actual byte size
+      const rawByteSize = message.raw.length / 2;
+      
+      // LoRa max packet size is ~255 bytes, anything beyond is suspicious
+      if (rawByteSize > this.config.maxPacketSize) {
+        this.recordAnomaly(state, 'packet_size', `Raw packet size ${rawByteSize} bytes exceeds limit ${this.config.maxPacketSize}`);
       }
-    } catch (error) {
-      // If not JSON or no raw field, skip check
     }
 
     // Check rate limit
     if (!this.checkRateLimit(state)) {
-      console.log(`[ABUSE] [${publicKey.substring(0, 8)}] Rate limit exceeded`);
+      debug(() => `[ABUSE] [${publicKey.substring(0, 8)}] Rate limit exceeded`);
       this.muteClient(state, 'rate_limit_exceeded');
       return false;
     }
 
     // Check for duplicates
-    const payload = packet.payload.toString();
     if (!this.checkDuplicates(state, payload)) {
-      console.log(`[ABUSE] [${publicKey.substring(0, 8)}] Duplicate packet detected`);
+      debug(() => `[ABUSE] [${publicKey.substring(0, 8)}] Duplicate packet detected`);
       return false;
     }
 
@@ -645,8 +703,8 @@ export class AbuseDetector {
   // Detection Methods
   // ============================================================================
 
-  public checkDuplicates(state: ClientTrustState, payload: string): boolean {
-    const hash = createHash('sha256').update(payload).digest('hex');
+  public checkDuplicates(state: ClientTrustState, payload: Buffer): boolean {
+    const packetHash = hash('sha256', payload, 'base64').slice(0, 22);
     const now = Date.now();
 
     // Clean old hashes (outside window)
@@ -655,7 +713,7 @@ export class AbuseDetector {
     );
 
     // Check if hash exists
-    const existingHash = state.recentPacketHashes.find(item => item.hash === hash);
+    const existingHash = state.recentPacketHashes.find(item => item.hash === packetHash);
     
     // Reset duplicate rate window if expired
     if (now - state.duplicateRateWindow.windowStart > state.duplicateRateWindow.windowMs) {
@@ -712,7 +770,7 @@ export class AbuseDetector {
     }
 
     // New unique packet - add to tracking
-    state.recentPacketHashes.push({ hash, timestamp: now, count: 1 });
+    state.recentPacketHashes.push({ hash: packetHash, timestamp: now, count: 1 });
     
     // Limit size
     if (state.recentPacketHashes.length > this.config.duplicateWindowSize) {
@@ -816,7 +874,7 @@ export class AbuseDetector {
       state.anomalies.shift();
     }
 
-    console.log(`[ABUSE] [${state.publicKey.substring(0, 8)}] Anomaly: ${type} - ${details}`);
+    debug(() => `[ABUSE] [${state.publicKey.substring(0, 8)}] Anomaly: ${type} - ${details}`);
 
     if (state.anomalyCount >= this.config.anomalyThreshold) {
       this.muteClient(state, `anomaly_threshold_exceeded (${state.anomalyCount} anomalies)`);
@@ -835,7 +893,8 @@ export class AbuseDetector {
       state.muteReason = reason;
       this.stats.totalClientsMuted++;
       console.log(`[ABUSE] [${state.publicKey.substring(0, 8)}] MUTED (reason: ${reason})`);
-    } else {
+    } else if (Date.now() - (state.wouldMuteLoggedAt ?? 0) > WOULD_MUTE_LOG_INTERVAL_MS) {
+      state.wouldMuteLoggedAt = Date.now();
       console.log(`[ABUSE] [${state.publicKey.substring(0, 8)}] WOULD MUTE (reason: ${reason}) [enforcement disabled]`);
     }
   }

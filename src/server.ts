@@ -1,15 +1,54 @@
-import Aedes from 'aedes';
-import { createServer } from 'http';
-import { WebSocketServer } from 'ws';
-import { Duplex } from 'stream';
-import { verifyAuthToken } from '@michaelhart/meshcore-decoder';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import type { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { Aedes } from 'aedes';
+import type { AedesPublishPacket, Client } from 'aedes';
 import { getAirportInfo } from 'airport-utils';
-import { RateLimiter } from './rate-limiter';
-import { getClientIP } from './ip-utils';
-import { AbuseDetector } from './abuse-detector';
-import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig } from './config';
+import { WebSocketServer } from 'ws';
+import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig } from './config.js';
+import { AbuseDetector } from './abuse-detector.js';
+import type { ClientTrustState } from './abuse-detector.js';
+import { verifyAuthToken } from './auth-token.js';
+import type { AuthTokenPayload } from './auth-token.js';
+import { getClientIP, isTrustedAddress } from './ip-utils.js';
+import { debug, printable } from './log.js';
+import { MemoryStore } from './memory-store.js';
+import { RateLimiter, rateLimitKey } from './rate-limiter.js';
+import { WebSocketStream } from './websocket-stream.js';
 
-// Load and validate configuration
+const KB = 1024;
+const MB = 1024 * KB;
+
+// Largest WebSocket message accepted. Observers send well under 10 KB.
+const MAX_MESSAGE_BYTES = 256 * KB;
+// Unsent data to hold for a subscriber that reads slowly before it is dropped
+const MAX_SUBSCRIBER_BACKLOG_BYTES = 32 * MB;
+// Subscribers get many small messages; send what arrived within this time as one frame
+const SUBSCRIBER_BATCH_MS = 10;
+// Wait this long before closing the socket of an ended session, so a client that
+// will fail again right away does not reconnect in a tight loop
+const SESSION_CLOSE_DELAY_MS = 30000;
+
+// Connections one public address may have open at a time
+const MAX_CONNECTIONS_PER_ADDRESS = 100;
+
+// Messages one publisher may send: a steady rate, and a burst for a backlog
+const PUBLISH_RATE_PER_SECOND = 50;
+const PUBLISH_BURST = 1000;
+
+// The /internal message repeats the login details and trust state, which change slowly
+const INTERNAL_INTERVAL_MS = 60000;
+const INTERNAL_MIN_INTERVAL_MS = 5000;
+
+const MAX_TOPIC_LENGTH = 256;
+const MAX_TOPIC_LEVELS = 8;
+const MAX_CACHED_TOPICS = 16;
+
+const MAINTENANCE_INTERVAL_MS = 60000;
+// How long after a publisher's last status an older one is still recognized
+const STATUS_MEMORY_MS = 24 * 60 * 60 * 1000;
+
 const mqttConfig = loadMqttConfig();
 const abuseConfig = loadAbuseConfig();
 const subscriberConfig = loadSubscriberConfig();
@@ -19,13 +58,19 @@ const HOST = mqttConfig.host;
 const EXPECTED_AUDIENCE = mqttConfig.expectedAudience;
 
 // Helper function to validate IATA airport codes
+const knownLocations = new Map<string, boolean>();
 function isValidIATACode(code: string): boolean {
-  try {
-    getAirportInfo(code);
-    return true;
-  } catch {
-    return false;
+  let valid = knownLocations.get(code);
+  if (valid === undefined) {
+    try {
+      getAirportInfo(code);
+      valid = true;
+    } catch {
+      valid = false;
+    }
+    knownLocations.set(code, valid); // At most 26^3 entries: callers check the format first
   }
+  return valid;
 }
 
 // Client types
@@ -41,6 +86,38 @@ enum SubscriberRole {
   LIMITED = 3          // All access but with hidden/sensitive data filtered
 }
 
+/** A publish topic that passed every check */
+interface PublishTopic {
+  topic: string;       // Normalized
+  location: string;
+  subtopic: string;
+}
+
+interface PublisherSession {
+  type: ClientType.PUBLISHER;
+  logPrefix: string;
+  publicKey: string;
+  tokenPayload: AuthTokenPayload;
+  topics: Map<string, PublishTopic>;
+  internalSentAt: number;
+  internalLocation: string;
+}
+
+interface SubscriberSession {
+  type: ClientType.SUBSCRIBER;
+  logPrefix: string;
+  username: string;
+  role: SubscriberRole;
+}
+
+/** An Aedes client plus what we know about it once it has logged in */
+type BrokerClient = Omit<Client, 'id' | 'conn'> & {
+  id: string;
+  conn: WebSocketStream;
+  session?: PublisherSession | SubscriberSession;
+  _disconnected?: boolean;
+};
+
 // Load subscriber users from environment variables
 // Format: SUBSCRIBER_1=username:password:role:maxConnections, SUBSCRIBER_2=username:password:role:maxConnections, etc.
 // Role: 1=admin (full+delete), 2=full_access (no hidden data), 3=limited (filtered data)
@@ -50,7 +127,7 @@ const subscriberRoles = new Map<string, SubscriberRole>();
 const subscriberMaxConnections = new Map<string, number>();
 
 // Track active connections per subscriber username
-const subscriberActiveConnections = new Map<string, Set<string>>();
+const subscriberActiveConnections = new Map<string, Set<WebSocketStream>>();
 
 let subscriberIndex = 1;
 while (true) {
@@ -98,7 +175,7 @@ while (true) {
     };
     console.log(`[CONFIG] Loaded subscriber user: ${username} (role: ${roleNames[role]}, maxConnections: ${maxConn})`);
   } else {
-    console.warn(`[CONFIG] Invalid format for SUBSCRIBER_${subscriberIndex}: ${subscriberEnvVar}`);
+    console.warn(`[CONFIG] Invalid format for SUBSCRIBER_${subscriberIndex}`);
   }
   
   subscriberIndex++;
@@ -110,856 +187,659 @@ if (subscriberUsers.size === 0) {
   console.log(`[CONFIG] Default max connections per subscriber: ${subscriberConfig.defaultMaxConnections}`);
 }
 
+// Counters for the periodic status line
+const counters = { received: 0, receivedBytes: 0, denied: 0, delivered: 0, logins: 0, failedLogins: 0, slowClients: 0 };
+const streams = new Set<WebSocketStream>();
+
 // Create Aedes MQTT broker
-const aedes = new Aedes();
+const store = new MemoryStore();
+const aedes = new Aedes({
+  persistence: store,
+  maxTopicLevels: MAX_TOPIC_LEVELS,
+  maxSubscriptions: 10000,
+  maxInflightInbound: 20,
+});
+await aedes.listen();
 
 // Rate limiting for failed connections
 const rateLimiter = new RateLimiter(60000, 10, 300000);
 
+// The one /internal topic that is retained for each publisher
+const internalTopics = new Map<string, string>();
+
 // Abuse detection
-const abuseDetector = new AbuseDetector(abuseConfig);
+const abuseDetector = new AbuseDetector(abuseConfig, publicKey => {
+  const topic = internalTopics.get(publicKey);
+  if (topic) {
+    internalTopics.delete(publicKey);
+    store.deleteRetained(topic);
+  }
+});
 
 // Helper to get client identifier for logging
-function getClientLogPrefix(client: any): string {
+function getClientLogPrefix(client: BrokerClient | null | undefined): string {
   if (!client) return '[UNKNOWN]';
-  
-  const clientType = client.clientType;
-  if (clientType === ClientType.PUBLISHER && client.publicKey) {
-    return `[O:${client.publicKey.substring(0, 8)}]`;
-  } else if (clientType === ClientType.SUBSCRIBER && client.username) {
-    return `[S:${client.username}]`;
-  }
-  return `[C:${client.id}]`;
+  return client.session?.logPrefix ?? `[C:${printable(client.id, 64)}]`;
 }
 
+function samePassword(given: string, expected: string): boolean {
+  const digest = (value: string) => createHash('sha256').update(value).digest();
+  return timingSafeEqual(digest(given), digest(expected));
+}
+
+// Connections that need no (further) failure recorded when they close
+const failureRecorded = new WeakSet<WebSocketStream>();
+
+function recordFailedLogin(stream: WebSocketStream): void {
+  counters.failedLogins++;
+  failureRecorded.add(stream);
+  if (rateLimiter.recordFailure(stream.clientIP)) {
+    console.log(`[RATE_LIMIT] IP ${printable(stream.clientIP, 64)} has been blocked`);
+  }
+}
+// This broker carries a live feed: nothing is kept for clients that are away
+aedes.preConnect = (_client, packet, callback) => {
+  packet.clean = true;
+  callback(null, true);
+};
+
 // Authentication handler
-aedes.authenticate = async (client, username, password, callback) => {
-  const logPrefix = `[C:${client.id}]`;
-  console.log(`${logPrefix} [AUTH] Authentication attempt - Username: ${username}`);
-
+aedes.authenticate = (aedesClient, username, password, callback) => {
+  const client = aedesClient as unknown as BrokerClient;
+  let accepted = false;
   try {
-    const usernameStr = username?.toString() || '';
-    const passwordStr = password?.toString() || '';
-
-    // Check if this is a subscriber login
-    if (subscriberUsers.has(usernameStr)) {
-      const expectedPassword = subscriberUsers.get(usernameStr);
-      if (passwordStr === expectedPassword) {
-        // Check connection limit before allowing
-        const maxConn = subscriberMaxConnections.get(usernameStr) || subscriberConfig.defaultMaxConnections;
-        const activeConns = subscriberActiveConnections.get(usernameStr) || new Set();
-        
-        if (activeConns.size >= maxConn) {
-          console.log(`${logPrefix} [AUTH] ✗ Subscriber connection limit exceeded (${usernameStr}, ${activeConns.size}/${maxConn})`);
-          callback(null, false);
-          return;
-        }
-        
-        // Track this connection
-        activeConns.add(client.id);
-        subscriberActiveConnections.set(usernameStr, activeConns);
-        
-        const role = subscriberRoles.get(usernameStr) || SubscriberRole.LIMITED;
-        console.log(`${logPrefix} [AUTH] ✓ Subscriber authenticated (${usernameStr}, role: ${role}, connections: ${activeConns.size}/${maxConn})`);
-        (client as any).clientType = ClientType.SUBSCRIBER;
-        (client as any).username = usernameStr;
-        (client as any).role = role;
-        
-        // Mark stream as authenticated
-        const stream = (client as any).conn;
-        if (stream && stream.clientIP) {
-          stream.authenticated = true;
-        }
-        
-        callback(null, true);
-      } else {
-        console.log(`${logPrefix} [AUTH] ✗ Subscriber authentication failed - Invalid password`);
-        callback(null, false);
-      }
-      return;
-    }
-
-    // Otherwise, check for JWT-based publisher authentication
-    // Username format: v1_{UPPERCASE_PUBLIC_KEY}
-    if (!usernameStr.startsWith('v1_')) {
-      console.log(`${logPrefix} [AUTH] ✗ Invalid username format: ${usernameStr}`);
-      callback(null, false);
-      return;
-    }
-
-    const publicKey = usernameStr.substring(3).toUpperCase().trim();
-    
-    // Validate public key format (should be 64 hex characters)
-    if (!/^[0-9A-F]{64}$/i.test(publicKey)) {
-      console.log(`${logPrefix} [AUTH] ✗ Invalid public key format: ${publicKey}`);
-      console.log(`${logPrefix} [AUTH] Public key length: ${publicKey.length}, hex dump: ${Buffer.from(publicKey).toString('hex')}`);
-      callback(null, false);
-      return;
-    }
-
-    if (!passwordStr || passwordStr.length === 0) {
-      console.log(`${logPrefix} [AUTH] ✗ No password provided`);
-      callback(null, false);
-      return;
-    }
-
-    // Verify the auth token using meshcore-decoder
-    const tokenPayload = await verifyAuthToken(passwordStr, publicKey);
-    console.debug(`${logPrefix} [AUTH] Token input: "${passwordStr}"`);
-
-    
-    if (!tokenPayload) {
-      console.log(`${logPrefix} [AUTH] ✗ Invalid token signature`);
-      console.debug(`${logPrefix} [AUTH] Token input: "${passwordStr}"`);      
-      console.debug(`${logPrefix} [AUTH] Public key: ${publicKey}`);
-      console.debug(`${logPrefix} [AUTH] Token hex: ${Buffer.from(passwordStr).toString('hex')}`);
-      callback(null, false);
-      return;
-    }
-    
-    // Validate audience claim if configured
-    if (EXPECTED_AUDIENCE && tokenPayload.aud !== EXPECTED_AUDIENCE) {
-      console.log(`${logPrefix} [AUTH] ✗ Invalid audience: ${tokenPayload.aud} (expected: ${EXPECTED_AUDIENCE})`);
-      callback(null, false);
-      return;
-    }
-    
-    const shortKey = publicKey.substring(0, 8);
-    console.log(`[O:${shortKey}] [AUTH] ✓ Publisher authenticated${tokenPayload.aud ? ` [aud: ${tokenPayload.aud}]` : ''}`);
-    // Store the public key and client type with the client for later use
-    (client as any).publicKey = publicKey;
-    (client as any).tokenPayload = tokenPayload;
-    (client as any).clientType = ClientType.PUBLISHER;
-    
-    // Mark stream as authenticated
-    const stream = (client as any).conn;
-    if (stream && stream.clientIP) {
-      stream.authenticated = true;
-    }
-    
-    // Initialize abuse detection tracking
-    const clientIP = stream?.clientIP;
-    abuseDetector.initializeClient(publicKey, `v1_${publicKey}`, clientIP);
-    
-    callback(null, true);
+    accepted = logIn(client, username?.toString() || '', password?.toString() || '');
   } catch (error) {
-    console.error(`${logPrefix} [AUTH] Error during authentication:`, error);
-    callback(null, false);
+    console.error(`${getClientLogPrefix(client)} [AUTH] Error during authentication:`, error);
   }
+  callback(null, accepted);
 };
 
-// Authorization handler (control topic access)
-aedes.authorizePublish = (client, packet, callback) => {
-  if (!client) {
-    callback(new Error('No client'));
+/** Check the login and set up the client's session. Returns whether it is accepted. */
+function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): boolean {
+  const stream = client.conn;
+
+  const reject = (reason: string): false => {
+    console.log(`${getClientLogPrefix(client)} [AUTH] ✗ ${reason}`);
+    return false;
+  };
+
+  // Check if this is a subscriber login
+  const expectedPassword = subscriberUsers.get(usernameStr);
+  if (expectedPassword !== undefined) {
+    if (!samePassword(passwordStr, expectedPassword)) {
+      recordFailedLogin(stream);
+      return reject(`Subscriber authentication failed - Invalid password (${usernameStr})`);
+    }
+
+    // Sessions belong to the account that opened them, whatever client ID they chose
+    const clientId = `${usernameStr}/${client.id}`;
+
+    // Check connection limit before allowing. A connection with the same client ID
+    // does not count, because this one replaces it.
+    const maxConn = subscriberMaxConnections.get(usernameStr) || subscriberConfig.defaultMaxConnections;
+    const activeConns = subscriberActiveConnections.get(usernameStr)!;
+    const others = [...activeConns].filter(conn => conn.client?.id !== clientId).length;
+    if (others >= maxConn) {
+      failureRecorded.add(stream);
+      return reject(`Subscriber connection limit exceeded (${usernameStr}, ${others}/${maxConn})`);
+    }
+
+    activeConns.add(stream);
+    stream.once('close', () => activeConns.delete(stream));
+
+    const role = subscriberRoles.get(usernameStr) || SubscriberRole.LIMITED;
+    client.id = clientId;
+    client.session = { type: ClientType.SUBSCRIBER, logPrefix: `[S:${usernameStr}]`, username: usernameStr, role };
+    stream.authenticated = true;
+    stream.maxOutputBytes = MAX_SUBSCRIBER_BACKLOG_BYTES;
+    stream.batchMs = SUBSCRIBER_BATCH_MS;
+    stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
+    counters.logins++;
+    console.log(`[S:${usernameStr}] [AUTH] ✓ Subscriber authenticated (role: ${role}, connections: ${others + 1}/${maxConn})`);
+    return true;
+  }
+
+  // Otherwise, check for JWT-based publisher authentication
+  // Username format: v1_{UPPERCASE_PUBLIC_KEY}
+  const publicKey = usernameStr.substring(3).toUpperCase().trim();
+  if (!usernameStr.startsWith('v1_') || !/^[0-9A-F]{64}$/.test(publicKey)) {
+    recordFailedLogin(stream);
+    return reject(`Invalid username format: ${printable(usernameStr, 80)}`);
+  }
+
+  const { payload, error } = verifyAuthToken(passwordStr, publicKey);
+  if (!payload) {
+    recordFailedLogin(stream);
+    return reject(`Login failed for ${publicKey.substring(0, 8)}: ${error}`);
+  }
+
+  // Validate audience claim if configured
+  if (EXPECTED_AUDIENCE && payload.aud !== EXPECTED_AUDIENCE) {
+    recordFailedLogin(stream);
+    return reject(`Invalid audience for ${publicKey.substring(0, 8)}: ${printable(payload.aud, 80)} (expected: ${EXPECTED_AUDIENCE})`);
+  }
+
+  const logPrefix = `[O:${publicKey.substring(0, 8)}]`;
+  client.id = `${publicKey}/${client.id}`;
+  client.session = {
+    type: ClientType.PUBLISHER,
+    logPrefix,
+    publicKey,
+    tokenPayload: payload,
+    topics: new Map(),
+    internalSentAt: 0,
+    internalLocation: '',
+  };
+  stream.authenticated = true;
+  stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
+  counters.logins++;
+  console.log(`${logPrefix} [AUTH] ✓ Publisher authenticated`);
+
+  // Tracking of a new publisher starts with its first accepted message
+  abuseDetector.recordConnection(publicKey, stream.clientIP);
+
+  return true;
+}
+
+/** Check a publisher's topic. Returns the normalized topic, or why it is refused. */
+function checkPublishTopic(topic: string, publicKey: string): PublishTopic | string {
+  // Required format: meshcore/{IATA}/{PUBLIC_KEY}/subtopic
+  // Examples:
+  //   meshcore/SEA/ABCD1234.../packets
+  //   meshcore/SEA/ABCD1234.../status
+  if (!topic.startsWith('meshcore/')) {
+    return 'Publishers can only publish to meshcore/* topics';
+  }
+  if (/[+#\0]/.test(topic)) {
+    return 'Topic must not contain wildcards';
+  }
+  const topicParts = topic.split('/').map(part => part.trim());
+  if (topicParts.length < 4) {
+    return 'Topic must be meshcore/IATA/PUBKEY/subtopic format (4 parts required)';
+  }
+  if (topicParts.length > MAX_TOPIC_LEVELS || topic.length > MAX_TOPIC_LENGTH) {
+    return 'Topic is too long';
+  }
+
+  // "test" is a special region, normalized to lowercase. Others must be 3 uppercase letters.
+  let location = topicParts[1];
+  if (location === 'XXX') {
+    return 'XXX is a placeholder - please configure your actual IATA location code';
+  }
+  if (location.toLowerCase() === 'test') {
+    location = 'test';
+  } else if (!/^[A-Z]{3}$/.test(location)) {
+    return 'Location must be exactly 3 uppercase letters (e.g., SEA, PDX, BOS) or "test"';
+  } else if (!isValidIATACode(location)) {
+    return 'Location must be a valid IATA international airport code or "test"';
+  }
+
+  const topicPublicKey = topicParts[2].toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(topicPublicKey)) {
+    return 'Public key in topic must be 64 hex characters';
+  }
+  if (topicPublicKey !== publicKey) {
+    return 'Public key in topic must match authenticated public key';
+  }
+
+  // The broker writes /internal and admins write /serial/commands
+  const subtopic = topicParts.slice(3).join('/');
+  if (topicParts[3] === 'internal' || (topicParts[3] === 'serial' && subtopic !== 'serial/responses')) {
+    return `Publishers cannot publish to ${subtopic}`;
+  }
+
+  // Normalizing prevents duplicate topics with different casing (e.g., 7553b337... vs 7553B337...)
+  return { topic: `meshcore/${location}/${publicKey}/${subtopic}`, location, subtopic };
+}
+
+/** Publish the login details and trust state to the ADMIN-only /internal topic (contains PII) */
+function publishInternal(session: PublisherSession, location: string, state: ClientTrustState): void {
+  const now = Date.now();
+  const interval = location === session.internalLocation ? INTERNAL_INTERVAL_MS : INTERNAL_MIN_INTERVAL_MS;
+  if (now - session.internalSentAt < interval) return;
+  session.internalSentAt = now;
+  session.internalLocation = location;
+
+  const { publicKey } = session;
+  const topic = `meshcore/${location}/${publicKey}/internal`;
+
+  // Retained so admins can see it later, one per tracked publisher
+  const previousTopic = internalTopics.get(publicKey);
+  if (previousTopic !== topic) {
+    if (previousTopic) store.deleteRetained(previousTopic);
+    internalTopics.set(publicKey, topic);
+  }
+
+  aedes.publish({
+    cmd: 'publish',
+    topic,
+    payload: Buffer.from(JSON.stringify({
+      origin_id: publicKey,
+      timestamp: now,
+      jwt_payload: session.tokenPayload,
+      trust_state: getTrustMetrics(state),
+    })),
+    qos: 0,
+    dup: false,
+    retain: true,
+  }, (err) => {
+    if (err) {
+      console.error(`${session.logPrefix} [INTERNAL] Failed to publish JWT payload:`, err);
+    }
+  });
+}
+
+function getTrustMetrics(trustState: ClientTrustState) {
+  const { clockTracking } = trustState;
+  const clockQuality = clockTracking.erraticJumps.length === 0 ? 'stable' :
+                       clockTracking.erraticJumps.length < 3 ? 'syncing' : 'erratic';
+  return {
+    status: trustState.status,
+    enforcement_enabled: abuseConfig.enforcementEnabled,
+    totalPacketsReceived: trustState.totalPacketsReceived,
+    totalPacketsSilenced: trustState.totalPacketsSilenced,
+    duplicateCount: trustState.duplicateCount,
+    anomalyCount: trustState.anomalyCount,
+    anomalies: trustState.anomalies.slice(0, 20).map(a => ({
+      type: a.type,
+      details: a.details,
+      timestamp: a.timestamp,
+    })),
+    peakRateObserved: Math.round(trustState.peakRateObserved * 100) / 100,
+    tokenBucket: {
+      tokens: Math.round(trustState.tokenBucket.tokens * 10) / 10,
+      capacity: trustState.tokenBucket.capacity,
+    },
+    iataTracking: {
+      currentIata: trustState.currentIata,
+      iataChangeCount24h: trustState.iataChangeCount24h,
+      iataHistory: trustState.iataHistory.map(h => h.iata),
+    },
+    clockTracking: {
+      estimatedOffset: clockTracking.estimatedOffset ?
+        Math.round(clockTracking.estimatedOffset / 1000) : undefined,
+      erraticJumpCount: clockTracking.erraticJumps.length,
+      lastDeviceTimestamp: clockTracking.lastDeviceTimestamp,
+      clockQuality,
+    },
+    recentIPs: trustState.recentIPs.slice(0, 10).map(ip => ({
+      ip: ip.ip,
+      connectionCount: ip.connectionCount,
+      lastSeen: ip.lastSeen,
+    })),
+  };
+}
+
+/** Returns why a subscriber may not publish this, or undefined if it may */
+function checkSubscriberPublish(session: SubscriberSession, packet: { topic: string; retain: boolean; payload: Buffer | string }): string | undefined {
+  if (session.role !== SubscriberRole.ADMIN) {
+    return 'Subscriber clients are subscribe-only';
+  }
+
+  // Admin subscribers (role 1) can publish empty retained messages to delete them
+  if (packet.retain && packet.payload.length === 0) {
+    return undefined;
+  }
+
+  // Admin subscribers (role 1) can publish to serial/commands topics for remote serial access
+  // Topic format: meshcore/{IATA}/{PUBLIC_KEY}/serial/commands
+  if (packet.topic.endsWith('/serial/commands')) {
+    const parts = packet.topic.split('/');
+    // Basic format validation (real validation happens at meshcoretomqtt via JWT)
+    const valid = parts.length === 5 && parts[0] === 'meshcore' && parts[3] === 'serial'
+      && (/^[A-Z]{3}$/i.test(parts[1]) || parts[1].toLowerCase() === 'test')
+      && /^[0-9A-Fa-f]{64}$/.test(parts[2]);
+    return valid ? undefined : 'Invalid serial/commands topic format';
+  }
+
+  return 'Subscriber clients are subscribe-only';
+}
+
+// Messages each publisher has left to send, shared by all its connections
+const publishAllowances = new Map<string, { messages: number; updatedAt: number }>();
+
+function spendPublishAllowance(publicKey: string): boolean {
+  const now = Date.now();
+  let allowance = publishAllowances.get(publicKey);
+  if (!allowance) {
+    allowance = { messages: PUBLISH_BURST, updatedAt: now };
+    publishAllowances.set(publicKey, allowance);
+  }
+  const earned = (now - allowance.updatedAt) / 1000 * PUBLISH_RATE_PER_SECOND;
+  allowance.messages = Math.min(PUBLISH_BURST, allowance.messages + earned);
+  allowance.updatedAt = now;
+  if (allowance.messages < 1) return false;
+  allowance.messages -= 1;
+  return true;
+}
+
+/** Returns why this publish is refused, or undefined if it is accepted */
+function checkPublisherPublish(session: PublisherSession, stream: WebSocketStream, packet: { topic: string; retain: boolean; payload: Buffer | string }): string | undefined {
+  // A sender that keeps flooding is disconnected
+  if (!spendPublishAllowance(session.publicKey)) {
+    return 'Publishing too fast';
+  }
+
+  // Publishers' messages are a live feed and are never retained. A retained "offline"
+  // will or an old status would otherwise reach the ingestor when it restarts.
+  packet.retain = false;
+
+  // Publishers use the same few topics over and over
+  let checked = session.topics.get(packet.topic);
+  if (!checked) {
+    const result = checkPublishTopic(packet.topic, session.publicKey);
+    if (typeof result === 'string') return result;
+    checked = result;
+    if (session.topics.size < MAX_CACHED_TOPICS) {
+      session.topics.set(packet.topic, checked);
+    }
+  }
+  packet.topic = checked.topic;
+
+  const payload = Buffer.isBuffer(packet.payload) ? packet.payload : Buffer.from(packet.payload);
+
+  // serial/responses - payload is a JWT string (3 base64url parts), not JSON
+  if (checked.subtopic === 'serial/responses') {
+    return /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(payload.toString('utf-8'))
+      ? undefined
+      : 'serial/responses payload must be a valid JWT';
+  }
+
+  // Validate that the message contains origin_id matching the authenticated public key
+  let message: any;
+  try {
+    message = JSON.parse(payload.toString('utf-8'));
+  } catch {
+    return 'Message is not valid JSON';
+  }
+  if (typeof message?.origin_id !== 'string') {
+    return 'Message must contain origin_id field';
+  }
+  if (message.origin_id.toUpperCase() !== session.publicKey) {
+    return 'origin_id must match authenticated public key';
+  }
+
+  // Track with abuse detector (no enforcement, just tracking)
+  const state = abuseDetector.getClientStats(session.publicKey)
+    ?? abuseDetector.initializeClient(session.publicKey, `v1_${session.publicKey}`, stream.clientIP);
+  abuseDetector.checkIataChange(state, checked.location);
+  abuseDetector.recordPacket(state, payload, message);
+
+  publishInternal(session, checked.location, state);
+  return undefined;
+}
+
+// Authorization handler (control topic access). Also called for last-will messages.
+aedes.authorizePublish = (aedesClient, packet, callback) => {
+  const client = aedesClient as unknown as BrokerClient | null;
+  const session = client?.session;
+  if (!client || !session) {
+    callback(new Error('Not logged in'));
     return;
   }
-  
-  const logPrefix = getClientLogPrefix(client);
-  const clientType = (client as any).clientType;
-  
-  // Important: Strip retain flag from /status messages to prevent stale data on ingestor restart
-  // LWT (offline) messages are also STATUS messages and should NOT be retained
-  if (packet.topic.endsWith('/status') && packet.retain) {
-    console.log(`${logPrefix} [AUTHZ] Stripping retain flag from STATUS message -> ${packet.topic}`);
-    packet.retain = false;
+
+  const requestedTopic = packet.topic;
+  let refused: string | undefined;
+  try {
+    refused = session.type === ClientType.PUBLISHER
+      ? checkPublisherPublish(session, client.conn, packet)
+      : checkSubscriberPublish(session, packet);
+  } catch (error) {
+    refused = `Message could not be handled: ${printable((error as Error)?.message)}`;
   }
-  
-  // Subscriber clients cannot publish (subscribe-only)
-  if (clientType === ClientType.SUBSCRIBER) {
-    const role = (client as any).role || SubscriberRole.LIMITED;
-    
-    // Admin subscribers (role 1) can publish empty retained messages to delete them
-    if (role === SubscriberRole.ADMIN && packet.retain && packet.payload.length === 0) {
-      console.log(`${logPrefix} [AUTHZ] ✓ Admin delete authorized -> ${packet.topic}`);
-      callback(null);
-      return;
-    }
-    
-    // Admin subscribers (role 1) can publish to serial/commands topics for remote serial access
-    // Topic format: meshcore/{IATA}/{PUBLIC_KEY}/serial/commands
-    if (role === SubscriberRole.ADMIN && packet.topic.endsWith('/serial/commands')) {
-      const parts = packet.topic.split('/');
-      // Validate: meshcore / IATA / PUBLIC_KEY / serial / commands (5 parts)
-      if (parts.length === 5 && parts[0] === 'meshcore' && parts[3] === 'serial') {
-        const iata = parts[1];
-        const publicKey = parts[2];
-        // Basic format validation (real validation happens at meshcoretomqtt via JWT)
-        const isValidIata = /^[A-Z]{3}$/i.test(iata) || iata.toLowerCase() === 'test';
-        const isValidPubKey = /^[0-9A-Fa-f]{64}$/.test(publicKey);
-        if (isValidIata && isValidPubKey) {
-          console.log(`${logPrefix} [AUTHZ] ✓ Admin serial command authorized -> ${packet.topic}`);
-          callback(null);
-          return;
-        }
-      }
-      console.log(`${logPrefix} [AUTHZ] ✗ Serial command denied (invalid topic format) -> ${packet.topic}`);
-      callback(new Error('Invalid serial/commands topic format'));
-      return;
-    }
-    
-    console.log(`${logPrefix} [AUTHZ] ✗ Publish denied (subscriber) -> ${packet.topic}`);
-    callback(new Error('Subscriber clients are subscribe-only'));
+
+  if (refused) {
+    counters.denied++;
+    console.log(`${session.logPrefix} [AUTHZ] ✗ Publish denied -> ${printable(requestedTopic)} (${refused})`);
+    callback(new Error(refused)); // Aedes ends the session
     return;
   }
-  
-  // Publisher clients can only publish to meshcore/* topics
-  if (clientType === ClientType.PUBLISHER) {
-    if (!packet.topic.startsWith('meshcore/')) {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (not meshcore/*)`);
-      callback(new Error('Publishers can only publish to meshcore/* topics'));
-      return;
-    }
 
-    // Validate topic format
-    // Required format: meshcore/{IATA}/{PUBLIC_KEY}/subtopic
-    // Examples:
-    //   meshcore/SEA/ABCD1234.../packets
-    //   meshcore/SEA/ABCD1234.../status
-    //   meshcore/SEA/ABCD1234.../internal (ADMIN only)
-    const topicParts = packet.topic.split('/').map(part => part.trim());
-    if (topicParts.length < 4) {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (must be meshcore/IATA/PUBKEY/subtopic format)`);
-      callback(new Error('Topic must be meshcore/IATA/PUBKEY/subtopic format (4 parts required)'));
-      return;
-    }
-    
-    const locationCode = topicParts[1].trim();
-    const iataRegex = /^[A-Z]{3}$/;
-    
-    // Reject XXX explicitly (default placeholder value)
-    if (locationCode === 'XXX') {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (XXX not valid, configure actual IATA)`);
-      console.log(`${logPrefix} [DISCONNECT] Closing client - Invalid location code: XXX`);
-      console.log(`${logPrefix} [DISCONNECT] Full topic: "${packet.topic}"`);
-      callback(new Error('XXX is a placeholder - please configure your actual IATA location code'));
-      client.close();
-      return;
-    }
-    
-    // Check if this is the special "test" region and normalize it to lowercase
-    const isTestRegion = locationCode.toLowerCase() === 'test';
-    
-    if (isTestRegion) {
-      console.log(`${logPrefix} [AUTHZ] ✓ Using test region -> ${packet.topic}`);
-      // Continue to validation, don't return here
-    } else {
-      // First check format (must be 3 uppercase letters, no normalization)
-      if (!iataRegex.test(locationCode)) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid format)`);
-        console.log(`${logPrefix} [DISCONNECT] Closing client - Invalid location format`);
-        console.log(`${logPrefix} [DISCONNECT] Location code: "${locationCode}" (length: ${locationCode.length})`);
-        console.log(`${logPrefix} [DISCONNECT] Location hex: ${Buffer.from(locationCode).toString('hex')}`);
-        console.log(`${logPrefix} [DISCONNECT] Full topic: "${packet.topic}"`);
-        callback(new Error('Location must be exactly 3 uppercase letters (e.g., SEA, PDX, BOS) or "test"'));
-        client.close();
-        return;
-      }
-      
-      // Then check if it's a valid IATA code
-      if (!isValidIATACode(locationCode)) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid IATA)`);
-        console.log(`${logPrefix} [DISCONNECT] Closing client - Invalid IATA code`);
-        console.log(`${logPrefix} [DISCONNECT] Location code: "${locationCode}"`);
-        console.log(`${logPrefix} [DISCONNECT] Full topic: "${packet.topic}"`);
-        callback(new Error('Location must be a valid IATA international airport code or "test"'));
-        client.close();
-        return;
-      }
-    }
-    
-    // Validate public key in topic (required - topicParts[2])
-    const topicPublicKey = topicParts[2].trim().toUpperCase();
-    
-    // Validate it looks like a public key (64 hex chars)
-    if (!/^[0-9A-F]{64}$/i.test(topicPublicKey)) {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid pubkey format)`);
-      console.log(`${logPrefix} [DISCONNECT] Closing client - Invalid public key format in topic`);
-      console.log(`${logPrefix} [DISCONNECT] Topic pubkey: "${topicPublicKey}" (length: ${topicPublicKey.length})`);
-      console.log(`${logPrefix} [DISCONNECT] Topic pubkey hex: ${Buffer.from(topicPublicKey).toString('hex')}`);
-      console.log(`${logPrefix} [DISCONNECT] Full topic: "${packet.topic}"`);
-      callback(new Error('Public key in topic must be 64 hex characters'));
-      client.close();
-      return;
-    }
-    
-    // Validate topic public key matches authenticated client
-    const clientPublicKey = (client as any).publicKey.toUpperCase();
-    if (topicPublicKey !== clientPublicKey) {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (pubkey mismatch)`);
-      console.log(`${logPrefix} [DISCONNECT] Closing client - Public key mismatch`);
-      console.log(`${logPrefix} [DISCONNECT] Topic pubkey:  "${topicPublicKey}"`);
-      console.log(`${logPrefix} [DISCONNECT] Client pubkey: "${clientPublicKey}"`);
-      console.log(`${logPrefix} [DISCONNECT] Full topic: "${packet.topic}"`);
-      callback(new Error('Public key in topic must match authenticated public key'));
-      client.close();
-      return;
-    }
-
-    // Normalize the topic to UPPERCASE for IATA codes and public key component
-    // This prevents duplicate topics with different casing (e.g., 7553b337... vs 7553B337...)
-    // For the test region, always normalize to lowercase "test"
-    const normalizedLocation = isTestRegion ? 'test' : locationCode.toUpperCase();
-    const normalizedTopic = `meshcore/${normalizedLocation}/${clientPublicKey}/${topicParts.slice(3).join('/')}`;
-    
-    // Update the packet topic to the normalized version
-    if (packet.topic !== normalizedTopic) {
-      console.log(`${logPrefix} [AUTHZ] Normalized topic: ${packet.topic} -> ${normalizedTopic}`);
-      packet.topic = normalizedTopic;
-    }
-
-    // Special handling for serial/responses - payload is a JWT string, not JSON
-    // Topic format: meshcore/{IATA}/{PUBLIC_KEY}/serial/responses
-    const subtopic = topicParts.slice(3).join('/');
-    if (subtopic === 'serial/responses') {
-      const payload = packet.payload.toString('utf-8');
-      // Validate it looks like a JWT (3 base64url parts separated by dots)
-      const jwtParts = payload.split('.');
-      if (jwtParts.length !== 3) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid JWT format)`);
-        callback(new Error('serial/responses payload must be a valid JWT'));
-        return;
-      }
-      // Basic JWT format check - each part should be base64url encoded
-      const base64urlRegex = /^[A-Za-z0-9_-]+$/;
-      if (!jwtParts.every(part => base64urlRegex.test(part))) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid JWT encoding)`);
-        callback(new Error('serial/responses payload must be a valid JWT'));
-        return;
-      }
-      console.log(`${logPrefix} [AUTHZ] ✓ Publish authorized (serial response) -> ${packet.topic}`);
-      callback(null);
-      return;
-    }
-
-    // Validate that the message contains origin_id matching the authenticated public key
-    try {
-      const payload = packet.payload.toString('utf-8');
-      const message = JSON.parse(payload);
-      
-      if (!message.origin_id) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (missing origin_id)`);
-        callback(new Error('Message must contain origin_id field'));
-        return;
-      }
-      
-      // Normalize both to uppercase for comparison
-      const messageOriginId = message.origin_id.toUpperCase();
-      const normalizedClientKey = clientPublicKey.toUpperCase();
-      
-      if (messageOriginId !== normalizedClientKey) {
-        console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (origin_id mismatch)`);
-        callback(new Error('origin_id must match authenticated public key'));
-        return;
-      }
-      
-      // Track with abuse detector (no enforcement, just tracking)
-      // Use normalizedLocation to ensure consistent tracking regardless of case
-      
-      // Check IATA changes
-      const publicKey = (client as any).publicKey;
-      const trustState = abuseDetector.getClientStats(publicKey);
-      if (trustState) {
-        abuseDetector.checkIataChange(trustState, normalizedLocation);
-        
-        // Record packet
-        abuseDetector.recordPacket(client, packet);
-      }
-      
-      console.log(`${logPrefix} [AUTHZ] ✓ Publish authorized -> ${packet.topic}`);
-      
-      // Publish JWT payload to /internal topic (ADMIN-only, contains PII)
-      const tokenPayload = (client as any).tokenPayload;
-      if (tokenPayload) {
-        // Use normalizedLocation to ensure consistent internal topic naming
-        const internalTopic = `meshcore/${normalizedLocation}/${clientPublicKey}/internal`;
-        
-        // Get trust state for internal message
-        const trustState = abuseDetector.getClientStats(clientPublicKey);
-        let trustMetrics: any = null;
-        
-        if (trustState) {
-          const clockQuality = trustState.clockTracking.erraticJumps.length === 0 ? 'stable' :
-                             trustState.clockTracking.erraticJumps.length < 3 ? 'syncing' : 'erratic';
-          
-          trustMetrics = {
-            status: trustState.status,
-            enforcement_enabled: abuseConfig.enforcementEnabled,
-            totalPacketsReceived: trustState.totalPacketsReceived,
-            totalPacketsSilenced: trustState.totalPacketsSilenced,
-            duplicateCount: trustState.duplicateCount,
-            anomalyCount: trustState.anomalyCount,
-            anomalies: trustState.anomalies.slice(0, 20).map(a => ({
-              type: a.type,
-              details: a.details,
-              timestamp: a.timestamp,
-            })),
-            peakRateObserved: Math.round(trustState.peakRateObserved * 100) / 100,
-            tokenBucket: {
-              tokens: Math.round(trustState.tokenBucket.tokens * 10) / 10,
-              capacity: trustState.tokenBucket.capacity,
-            },
-            iataTracking: {
-              currentIata: trustState.currentIata,
-              iataChangeCount24h: trustState.iataChangeCount24h,
-              iataHistory: trustState.iataHistory.map(h => h.iata),
-            },
-            clockTracking: {
-              estimatedOffset: trustState.clockTracking.estimatedOffset ? 
-                Math.round(trustState.clockTracking.estimatedOffset / 1000) : undefined,
-              erraticJumpCount: trustState.clockTracking.erraticJumps.length,
-              lastDeviceTimestamp: trustState.clockTracking.lastDeviceTimestamp,
-              clockQuality,
-            },
-            recentIPs: trustState.recentIPs.slice(0, 10).map(ip => ({
-              ip: ip.ip,
-              connectionCount: ip.connectionCount,
-              lastSeen: ip.lastSeen,
-            })),
-          };
-        }
-        
-        const internalMessage = {
-          origin_id: clientPublicKey,
-          timestamp: Date.now(),
-          jwt_payload: tokenPayload,
-          trust_state: trustMetrics,
-        };
-        
-        // Publish to internal topic (retained so admins can see it later)
-        aedes.publish({
-          cmd: 'publish',
-          topic: internalTopic,
-          payload: Buffer.from(JSON.stringify(internalMessage)),
-          qos: 0,
-          dup: false,
-          retain: true
-        }, (err) => {
-          if (err) {
-            console.error(`${logPrefix} [INTERNAL] Failed to publish JWT payload:`, err);
-          } else {
-            console.log(`${logPrefix} [INTERNAL] Published JWT payload -> ${internalTopic}`);
-          }
-        });
-      }
-      
-      callback(null);
-    } catch (error) {
-      console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (invalid JSON or validation error)`);
-      callback(new Error('Invalid message format or origin_id validation failed'));
-    }
-    return;
-  }
-  
-  // Unknown client type
-  console.log(`${logPrefix} [AUTHZ] ✗ Publish denied -> ${packet.topic} (unknown client type)`);
-  callback(new Error('Unknown client type'));
+  counters.received++;
+  counters.receivedBytes += packet.payload.length;
+  debug(() => `${session.logPrefix} [PUBLISH] ${packet.topic} (${packet.payload.length} bytes)`);
+  callback(null);
 };
 
-aedes.authorizeSubscribe = (client, subscription, callback) => {
-  if (!client) {
-    callback(new Error('No client'));
+aedes.authorizeSubscribe = (aedesClient, subscription, callback) => {
+  const client = aedesClient as unknown as BrokerClient;
+  const session = client.session;
+  if (!session) {
+    callback(new Error('Not logged in'));
     return;
   }
-  
-  const logPrefix = getClientLogPrefix(client);
-  const clientType = (client as any).clientType;
-  
-  // Publisher clients cannot subscribe (publish-only) - EXCEPT their own serial/commands topic
-  if (clientType === ClientType.PUBLISHER) {
-    // Allow publishers to subscribe to their own serial/commands topic for remote serial access
-    // Topic format: meshcore/{IATA}/{PUBLIC_KEY}/serial/commands
-    if (subscription.topic.endsWith('/serial/commands')) {
-      const parts = subscription.topic.split('/');
-      if (parts.length === 5 && parts[0] === 'meshcore' && parts[3] === 'serial') {
-        const topicPublicKey = parts[2].toUpperCase();
-        const clientPublicKey = ((client as any).publicKey || '').toUpperCase();
-        // Publisher can only subscribe to their OWN serial/commands topic
-        if (topicPublicKey === clientPublicKey && clientPublicKey.length === 64) {
-          console.log(`${logPrefix} [AUTHZ] ✓ Subscribe authorized (own serial/commands) -> ${subscription.topic}`);
-          callback(null, subscription);
-          return;
-        }
-      }
-    }
-    console.log(`${logPrefix} [AUTHZ] ✗ Subscribe denied (publisher) -> ${subscription.topic}`);
-    console.log(`${logPrefix} [DISCONNECT] Closing client - Publishers cannot subscribe`);
-    callback(new Error('Publisher clients are publish-only'));
-    client.close();
-    return;
-  }
-  
-  // Subscriber clients can subscribe to any topic (they're listeners)
-  if (clientType === ClientType.SUBSCRIBER) {
-    console.log(`${logPrefix} [AUTHZ] ✓ Subscribe authorized -> ${subscription.topic}`);
+
+  // Subscriber clients can subscribe to any topic (they're listeners).
+  // authorizeForward decides what each role gets to see.
+  if (session.type === ClientType.SUBSCRIBER) {
+    debug(() => `${session.logPrefix} [AUTHZ] ✓ Subscribe authorized -> ${printable(subscription.topic)}`);
     callback(null, subscription);
     return;
   }
-  
-  // Unknown client type
-  console.log(`${logPrefix} [AUTHZ] ✗ Subscribe denied -> ${subscription.topic} (unknown client type)`);
-  callback(new Error('Unknown client type'));
+
+  // Publisher clients cannot subscribe (publish-only) - EXCEPT their own serial/commands topic
+  // for remote serial access. Topic format: meshcore/{IATA}/{PUBLIC_KEY}/serial/commands
+  const parts = subscription.topic.split('/');
+  if (parts.length === 5 && parts[0] === 'meshcore' && parts[3] === 'serial' && parts[4] === 'commands'
+      && parts[2].toUpperCase() === session.publicKey) {
+    callback(null, subscription);
+    return;
+  }
+  console.log(`${session.logPrefix} [AUTHZ] ✗ Subscribe denied (publisher) -> ${printable(subscription.topic)}`);
+  callback(new Error('Publisher clients are publish-only'));
 };
 
-// Track last seen status timestamp per origin_id to prevent race conditions
-const lastStatusTimestamps = new Map<string, number>();
+// Track last seen status timestamp per publisher to prevent race conditions
+const lastStatuses = new Map<string, { timestamp: number; receivedAt: number }>();
+
+/** Returns true for a status older than one already seen (LWT race condition) */
+function isStaleStatus(topic: string, message: any): boolean {
+  const publicKey = topic.split('/')[2];
+  const sentAt = message?.timestamp;
+  const timestamp = typeof sentAt === 'string' || typeof sentAt === 'number' ? new Date(sentAt).getTime() : 0;
+  // A device whose clock is far ahead must not make all its later statuses look old
+  if (!publicKey || !timestamp || timestamp > Date.now() + STATUS_MEMORY_MS) return false;
+
+  const last = lastStatuses.get(publicKey);
+  if (last && timestamp < last.timestamp) {
+    // This is a stale status message (probably a delayed LWT)
+    debug(() => `[FILTER] Blocking stale status message for ${publicKey.substring(0, 8)} (${new Date(timestamp).toISOString()} < ${new Date(last.timestamp).toISOString()})`);
+    return true;
+  }
+  lastStatuses.set(publicKey, { timestamp, receivedAt: Date.now() });
+  return false;
+}
+
+// Fields that LIMITED subscribers (role 3) do not get
+const STATUS_HIDDEN_FIELDS = ['stats', 'model', 'firmware_version'];
+const PACKET_HIDDEN_FIELDS = ['SNR', 'RSSI', 'score'];
+
+function withoutFields(message: any, fields: string[], original: Buffer): Buffer {
+  if (!message || !fields.some(field => message[field] !== undefined)) return original;
+  const filtered = { ...message };
+  for (const field of fields) delete filtered[field];
+  return Buffer.from(JSON.stringify(filtered));
+}
+
+/** What authorizeForward needs to know about one message, worked out once for all its receivers */
+interface ForwardInfo {
+  topic: string;
+  payload: Buffer | string;
+  adminOnly: boolean;
+  hiddenFields?: string[];
+  message?: any;
+  stale: boolean;
+  limitedPayload?: Buffer;
+}
+
+function getForwardInfo(topic: string, payload: Buffer | string): ForwardInfo {
+  const info: ForwardInfo = {
+    topic,
+    payload,
+    adminOnly: topic.startsWith('$SYS/') || topic.includes('/internal') || topic.includes('/serial/'),
+    stale: false,
+  };
+  const isStatus = topic.endsWith('/status');
+  if (payload.length > 0 && (isStatus || topic.endsWith('/packets'))) {
+    info.hiddenFields = isStatus ? STATUS_HIDDEN_FIELDS : PACKET_HIDDEN_FIELDS;
+    if (isStatus) {
+      info.message = parseMessage(payload);
+      info.stale = isStaleStatus(topic, info.message);
+    }
+  }
+  return info;
+}
+
+function parseMessage(payload: Buffer | string): any {
+  try {
+    return JSON.parse(payload.toString());
+  } catch {
+    return null; // Not JSON: pass it on as it is
+  }
+}
+
+// Aedes asks about every receiver of a message in a row, so remembering one is enough
+let lastForward: ForwardInfo | undefined;
 
 // Authorization handler for forwarding messages to subscribers (filter sensitive data)
-aedes.authorizeForward = (client, packet) => {
-  if (!client) {
-    return packet;
+aedes.authorizeForward = (aedesClient, packet) => {
+  const session = (aedesClient as unknown as BrokerClient).session;
+  if (!session) {
+    return null;
   }
-  
-  const clientType = (client as any).clientType;
-  const role = (client as any).role;
-  
-  // Block $SYS/* messages for non-admin subscribers (only role 1 can see system topics)
-  if (clientType === ClientType.SUBSCRIBER && role !== SubscriberRole.ADMIN) {
-    if (packet.topic.startsWith('$SYS/')) {
-      return null; // Block delivery of this message
-    }
+  try {
+    return getPacketForSession(session, packet);
+  } catch (error) {
+    debug(() => `[FILTER] Dropped a message on ${packet.topic}: ${printable((error as Error)?.message)}`);
+    return null;
   }
-  
-  // Critical: Block /internal topics for non-admin subscribers (contains PII)
-  if (clientType === ClientType.SUBSCRIBER && role !== SubscriberRole.ADMIN) {
-    if (packet.topic.includes('/internal')) {
-      return null; // Block delivery of this message
-    }
-  }
-  
-  // Block /serial/* topics for non-admin subscribers (remote serial access is admin-only)
-  if (clientType === ClientType.SUBSCRIBER && role !== SubscriberRole.ADMIN) {
-    if (packet.topic.includes('/serial/')) {
-      return null; // Block delivery of this message
-    }
-  }
-  
-  // Prevent stale status messages from overwriting newer ones (LWT race condition)
-  if (packet.topic.endsWith('/status') && packet.payload && packet.payload.length > 0) {
-    try {
-      const message = JSON.parse(packet.payload.toString());
-      const originId = message.origin_id;
-      const timestamp = message.timestamp ? new Date(message.timestamp).getTime() : 0;
-      
-      if (originId && timestamp) {
-        const lastTimestamp = lastStatusTimestamps.get(originId) || 0;
-        
-        if (timestamp < lastTimestamp) {
-          // This is a stale status message (probably a delayed LWT)
-          console.log(`[FILTER] Blocking stale status message for ${originId.substring(0, 8)} (${new Date(timestamp).toISOString()} < ${new Date(lastTimestamp).toISOString()})`);
-          return null; // Block this stale message
-        }
-        
-        // Update the last seen timestamp
-        lastStatusTimestamps.set(originId, timestamp);
-      }
-    } catch (error) {
-      // If parsing fails, let it through (don't block non-JSON status messages)
-      console.debug(`[FILTER] Failed to parse status message for timestamp check:`, error);
-    }
-  }
-  
-  // Only filter for LIMITED role subscribers (role 3)
-  if (clientType === ClientType.SUBSCRIBER && role === SubscriberRole.LIMITED) {
-    // Filter status messages (meshcore/*/status) to remove stats, model, and firmware_version
-    if (packet.topic.endsWith('/status') && packet.payload && packet.payload.length > 0) {
-      try {
-        const message = JSON.parse(packet.payload.toString());
-        
-        // Track if we need to filter anything
-        let filtered = false;
-        
-        // Remove the stats object if it exists
-        if (message.stats) {
-          delete message.stats;
-          filtered = true;
-        }
-        
-        // Remove model if it exists
-        if (message.model !== undefined) {
-          delete message.model;
-          filtered = true;
-        }
-        
-        // Remove firmware_version if it exists
-        if (message.firmware_version !== undefined) {
-          delete message.firmware_version;
-          filtered = true;
-        }
-        
-        // Only create new packet if we actually filtered something
-        if (filtered) {
-          return {
-            ...packet,
-            payload: Buffer.from(JSON.stringify(message))
-          };
-        }
-      } catch (error) {
-        // If JSON parsing fails, just return the original packet
-        console.debug(`[FILTER] Failed to parse status message for filtering:`, error);
-      }
-    }
-    
-    // Filter packet messages (meshcore/*/packets) to remove SNR, RSSI, score
-    if (packet.topic.endsWith('/packets') && packet.payload && packet.payload.length > 0) {
-      try {
-        const message = JSON.parse(packet.payload.toString());
-        
-        // Remove radio metrics if they exist
-        let filtered = false;
-        if (message.SNR !== undefined) {
-          delete message.SNR;
-          filtered = true;
-        }
-        if (message.RSSI !== undefined) {
-          delete message.RSSI;
-          filtered = true;
-        }
-        if (message.score !== undefined) {
-          delete message.score;
-          filtered = true;
-        }
-        
-        // Only create new packet if we actually filtered something
-        if (filtered) {
-          return {
-            ...packet,
-            payload: Buffer.from(JSON.stringify(message))
-          };
-        }
-      } catch (error) {
-        // If JSON parsing fails, just return the original packet
-        console.debug(`[FILTER] Failed to parse packet message for filtering:`, error);
-      }
-    }
-  }
-  
-  // No filtering needed - return original packet
-  return packet;
 };
 
-// Event handlers
-aedes.on('client', (client) => {
-  // Link stream to client if available
-  (client as any).stream = (client as any).conn;
-  
-  const logPrefix = getClientLogPrefix(client);
-  console.log(`${logPrefix} [CLIENT] Connected`);
-  console.log(`${logPrefix} [CLIENT] Connection details - conn exists: ${!!(client as any).conn}, clientIP: ${(client as any).conn?.clientIP}`);
-  
-  // Track when this client connected for disconnect timing
-  (client as any).connectedAt = Date.now();
-  
-  // Hook into the client's stream close event to see WHO closed it
-  const stream = (client as any).stream;
-  if (stream) {
-    const originalClose = stream.close?.bind(stream);
-    const originalDestroy = stream.destroy?.bind(stream);
-    
-    (stream as any).close = function(...args: any[]) {
-      console.log(`${logPrefix} [STREAM] close() called (server-initiated close)`);
-      if (originalClose) originalClose(...args);
-    };
-    
-    (stream as any).destroy = function(...args: any[]) {
-      console.log(`${logPrefix} [STREAM] destroy() called - error: ${args[0]?.message || 'none'}`);
-      if (originalDestroy) originalDestroy(...args);
-    };
+/** The packet as this client may see it, or null if it may not */
+function getPacketForSession(session: PublisherSession | SubscriberSession, packet: AedesPublishPacket): AedesPublishPacket | null {
+  if (lastForward?.payload !== packet.payload || lastForward.topic !== packet.topic) {
+    lastForward = getForwardInfo(packet.topic, packet.payload);
   }
-});
+  const info = lastForward;
 
-aedes.on('clientDisconnect', (client) => {
-  const logPrefix = getClientLogPrefix(client);
-  const connectedAt = (client as any).connectedAt;
-  const duration = connectedAt ? Math.round((Date.now() - connectedAt) / 1000) : 'unknown';
-  
-  console.log(`${logPrefix} [CLIENT] Disconnected (connected for ${duration}s)`);
-  
-  // Log additional info to debug why this client disconnected
-  if (client) {
-    console.log(`${logPrefix} [CLIENT] Disconnect details - clientType: ${(client as any).clientType}, publicKey: ${(client as any).publicKey?.substring(0, 8)}`);
-    
-    // Clean up subscriber connection tracking
-    const clientType = (client as any).clientType;
-    const username = (client as any).username;
-    if (clientType === ClientType.SUBSCRIBER && username) {
-      const activeConns = subscriberActiveConnections.get(username);
-      if (activeConns) {
-        activeConns.delete(client.id);
-        const maxConn = subscriberMaxConnections.get(username) || subscriberConfig.defaultMaxConnections;
-        console.log(`${logPrefix} [CLIENT] Subscriber connection removed (${username}, connections: ${activeConns.size}/${maxConn})`);
+  // Prevent stale status messages from overwriting newer ones
+  if (info.stale) {
+    return null;
+  }
+
+  if (session.type === ClientType.SUBSCRIBER && session.role !== SubscriberRole.ADMIN) {
+    // Critical: /internal topics contain PII, /serial/* is remote access, $SYS/* is about the broker
+    if (info.adminOnly) {
+      return null;
+    }
+    if (session.role === SubscriberRole.LIMITED && info.hiddenFields) {
+      info.limitedPayload ??= withoutFields(
+        info.message === undefined ? parseMessage(packet.payload) : info.message,
+        info.hiddenFields,
+        packet.payload as Buffer,
+      );
+      if (info.limitedPayload !== packet.payload) {
+        counters.delivered++;
+        return { ...packet, payload: info.limitedPayload } as AedesPublishPacket;
       }
     }
   }
-});
 
-aedes.on('publish', (packet, client) => {
-  if (client) {
-    const logPrefix = getClientLogPrefix(client);
-    console.log(`${logPrefix} [PUBLISH] ${packet.topic} (${packet.payload.length} bytes)`);
-  } else {
-    console.log(`[PUBLISH] Internal -> ${packet.topic} (${packet.payload.length} bytes)`);
+  counters.delivered++;
+  return packet;
+}
+
+// Event handlers
+aedes.on('clientError', (aedesClient, err) => {
+  const client = aedesClient as unknown as BrokerClient;
+  client.conn.closeReason ||= err.message;
+  if (err.message === 'client is reading too slowly') {
+    counters.slowClients++;
   }
 });
 
-aedes.on('subscribe', (subscriptions, client) => {
-  const logPrefix = getClientLogPrefix(client);
-  console.log(`${logPrefix} [SUBSCRIBE] Attempting to subscribe to: ${subscriptions.map(s => s.topic).join(', ')}`);
+(aedes as EventEmitter).on('error', (error: Error) => {
+  console.error('[BROKER] Internal error:', error);
 });
 
-// Log when client sends DISCONNECT packet (graceful disconnect)
-aedes.on('clientError', (client, err) => {
-  const logPrefix = getClientLogPrefix(client);
-  console.log(`${logPrefix} [ERROR] Client error: ${err.message}`);
+aedes.on('keepaliveTimeout', (aedesClient) => {
+  // Nobody is there to reconnect too quickly
+  (aedesClient as unknown as BrokerClient).conn.closeDelayMs = 0;
+});
+
+aedes.on('subscribe', (subscriptions, aedesClient) => {
+  const client = aedesClient as unknown as BrokerClient;
+  if (client?.session?.type === ClientType.SUBSCRIBER) {
+    debug(() => `${getClientLogPrefix(client)} [SUBSCRIBE] ${subscriptions.map(s => printable(s.topic)).join(', ')}`);
+  }
 });
 
 // Create HTTP server for WebSocket
-const httpServer = createServer((req, res) => {
-  // If this is not a WebSocket upgrade request, redirect to analyzer
-  if (!req.headers.upgrade || req.headers.upgrade.toLowerCase() !== 'websocket') {
-    console.log(`[HTTP] Non-WebSocket request from ${getClientIP(req)}, redirecting to analyzer`);
-    res.writeHead(301, { 'Location': 'https://analyzer.letsmesh.net/' });
-    res.end();
-    return;
-  }
+const httpServer = createServer({ keepAlive: true, keepAliveInitialDelay: 60000 }, (req, res) => {
+  // This is not a WebSocket upgrade request, redirect to analyzer
+  res.writeHead(301, { 'Location': 'https://analyzer.letsmesh.net/' });
+  res.end();
 });
 
 // Create WebSocket server
-const wsServer = new WebSocketServer({ server: httpServer });
+const wsServer = new WebSocketServer({ server: httpServer, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false });
+
+const connectionsByAddress = new Map<string, number>();
 
 wsServer.on('connection', (ws, req) => {
-  try {
-    const clientIP = getClientIP(req);
-    
-    // Check if IP is blocked
-    if (rateLimiter.isBlocked(clientIP)) {
-      console.log(`[RATE_LIMIT] Rejecting connection from blocked IP: ${clientIP}`);
-      // Terminate immediately without trying to send a close frame
-      ws.terminate();
-      return;
-    }
-    
-    console.log(`[WEBSOCKET] New WebSocket connection from ${clientIP}`);
-  
-  // Enable WebSocket ping/pong to keep connection alive
-  ws.on('ping', (data) => {
-    console.log(`[WEBSOCKET] Received WebSocket PING from ${clientIP}, sending PONG`);
-    ws.pong(data);
-  });
-  
-  ws.on('pong', () => {
-    console.log(`[WEBSOCKET] Received WebSocket PONG from ${clientIP}`);
-  });
-  
-  // Handle WebSocket errors
+  const clientIP = getClientIP(req);
+
+  // Handle WebSocket errors. The 'close' event follows.
   ws.on('error', (error) => {
-    // Log other WebSocket errors
-    console.error(`[WEBSOCKET] Error from ${clientIP}:`, error.message);
-  });
-  
-  // Create a duplex stream from the WebSocket
-  const stream = new Duplex({
-    read() {
-      // No-op, data is pushed via ws.on('message')
-    },
-    write(chunk, encoding, callback) {
-      if (ws.readyState === ws.OPEN) {
-        // Log MQTT PINGRESP packets (0xD0 = PINGRESP)
-        if (chunk instanceof Buffer && chunk.length >= 2 && chunk[0] === 0xD0) {
-          const clientInfo = (stream as any).client;
-          if (clientInfo) {
-            const logPrefix = getClientLogPrefix(clientInfo);
-            console.log(`${logPrefix} [MQTT] Sending PINGRESP (PONG) to client`);
-          } else {
-            console.log(`[MQTT] Sending PINGRESP (PONG) to unauthenticated client`);
-          }
-        }
-        
-        ws.send(chunk, (error) => {
-          // Suppress EPIPE errors - they're expected when client disconnects
-          if (error && (error as any).code !== 'EPIPE') {
-            const clientInfo = (stream as any).client;
-            if (clientInfo) {
-              const logPrefix = getClientLogPrefix(clientInfo);
-              console.error(`${logPrefix} [WEBSOCKET] Send error:`, error);
-            } else {
-              console.error('[WEBSOCKET] Send error:', error);
-            }
-          }
-          callback(error);
-        });
-      } else {
-        callback(new Error('WebSocket not open'));
-      }
-    }
+    console.log(`[WEBSOCKET] Error from ${printable(clientIP, 64)}: ${error.message}`);
   });
 
-  // Forward WebSocket messages to the stream
-  ws.on('message', (data) => {
-    // Log MQTT PINGREQ packets (0xC0 = PINGREQ) with client identifier
-    if (data instanceof Buffer && data.length >= 2 && data[0] === 0xC0) {
-      const clientInfo = (stream as any).client;
-      if (clientInfo) {
-        const logPrefix = getClientLogPrefix(clientInfo);
-        console.log(`${logPrefix} [MQTT] Received PINGREQ (PING) from client`);
-      } else {
-        console.log('[MQTT] Received PINGREQ (PING) from unauthenticated client');
-      }
-    }
-    stream.push(data);
+  // Check if IP is blocked
+  if (rateLimiter.isBlocked(clientIP)) {
+    debug(() => `[RATE_LIMIT] Rejecting connection from blocked IP: ${printable(clientIP, 64)}`);
+    // Terminate immediately without trying to send a close frame
+    ws.terminate();
+    return;
+  }
+
+  // Private addresses are our own services, or a proxy that does not name the client
+  const addressKey = rateLimitKey(clientIP);
+  const open = connectionsByAddress.get(addressKey) || 0;
+  if (open >= MAX_CONNECTIONS_PER_ADDRESS && !isTrustedAddress(clientIP)) {
+    debug(() => `[RATE_LIMIT] Too many connections from ${printable(clientIP, 64)}`);
+    ws.terminate();
+    return;
+  }
+  connectionsByAddress.set(addressKey, open + 1);
+  ws.on('close', () => {
+    const left = connectionsByAddress.get(addressKey)! - 1;
+    if (left > 0) connectionsByAddress.set(addressKey, left);
+    else connectionsByAddress.delete(addressKey);
   });
 
-  // Store client IP on stream for logging
-  (stream as any).clientIP = clientIP;
-  (stream as any).authenticated = false;
-  
-  // Handle WebSocket close
+  const connectedAt = Date.now();
+  const stream = new WebSocketStream(ws, clientIP);
+  streams.add(stream);
+
   ws.on('close', (code, reason) => {
-    const clientInfo = (stream as any).client;
-    const wasAuthenticated = (stream as any).authenticated;
-    
-    // Check if client properly authenticated (has clientType set)
-    const hasValidAuth = clientInfo && (clientInfo as any).clientType;
-    
-    if (hasValidAuth) {
-      const logPrefix = getClientLogPrefix(clientInfo);
-      console.log(`${logPrefix} [WEBSOCKET] Connection closed from ${clientIP} - Code: ${code}, Reason: ${reason.toString() || 'none'}`);
-    } else {
-      // Unauthenticated or invalid client - count as failed connection
-      console.log(`[C:${clientInfo?.id || 'null'}] [WEBSOCKET] Connection closed (unauthenticated) from ${clientIP} - Code: ${code}, Reason: ${reason.toString() || 'none'}`);
-      
-      if (!wasAuthenticated) {
-        const blocked = rateLimiter.recordFailure(clientIP);
-        if (blocked) {
-          console.log(`[RATE_LIMIT] IP ${clientIP} has been blocked`);
-        }
-      }
+    stream.closeReason ||= `connection closed, code ${code}${reason.length > 0 ? ` ${printable(reason.toString(), 64)}` : ''}`;
+    // Never logged in - count as failed connection
+    if (!stream.authenticated && !failureRecorded.has(stream)) {
+      recordFailedLogin(stream);
     }
-    stream.push(null);
   });
 
-  // Handle stream end
-  stream.on('end', () => {
-    const clientInfo = (stream as any).client;
-    if (clientInfo) {
-      const logPrefix = getClientLogPrefix(clientInfo);
-      console.log(`${logPrefix} [STREAM] Stream ended, closing WebSocket`);
-    } else {
-      console.log('[STREAM] Stream ended (unauthenticated), closing WebSocket');
-    }
-    ws.close();
+  stream.once('close', () => {
+    streams.delete(stream);
+    const client = stream.client as BrokerClient | undefined;
+    const seconds = Math.round((Date.now() - connectedAt) / 1000);
+    const reason = stream.closeReason || (client?._disconnected ? 'client disconnected' : 'session ended');
+    console.log(`${getClientLogPrefix(client)} [CLIENT] Disconnected after ${seconds}s (${reason})`);
   });
 
   // Pass the stream to Aedes
   aedes.handle(stream);
-  } catch (error) {
-    console.error('[WEBSOCKET] Error handling connection:', error);
-    try {
-      ws.terminate();
-    } catch (e) {
-      // Ignore errors when terminating
-    }
-  }
 });
 
 httpServer.listen(WS_PORT, HOST, () => {
@@ -984,21 +864,63 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log('Ready to accept connections...');
 });
 
-// Graceful shutdown
-process.on('SIGINT', () => {
-  console.log('\n[SHUTDOWN] Closing MQTT broker...');
-  abuseDetector.shutdown();
-  aedes.close(() => {
-    console.log('[SHUTDOWN] Broker closed');
-    process.exit(0);
-  });
-});
+// Housekeeping and a status line once a minute
+const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+loopDelay.enable();
+let lastCpu = process.cpuUsage();
+let lastMaintenance = Date.now();
 
-process.on('SIGTERM', () => {
+const maintenance = setInterval(() => {
+  rateLimiter.prune();
+
+  // A full allowance is the same as none recorded
+  for (const [publicKey, { updatedAt }] of publishAllowances) {
+    if (Date.now() - updatedAt > PUBLISH_BURST / PUBLISH_RATE_PER_SECOND * 1000) publishAllowances.delete(publicKey);
+  }
+  for (const [publicKey, { receivedAt }] of lastStatuses) {
+    if (Date.now() - receivedAt > STATUS_MEMORY_MS) lastStatuses.delete(publicKey);
+  }
+
+  const seconds = (Date.now() - lastMaintenance) / 1000;
+  lastMaintenance = Date.now();
+  const cpu = process.cpuUsage(lastCpu);
+  lastCpu = process.cpuUsage();
+  const memory = process.memoryUsage();
+  const perSecond = (count: number) => (count / seconds).toFixed(1);
+  const mb = (bytes: number) => `${Math.round(bytes / MB)}MB`;
+  const subscribers = [...subscriberActiveConnections.values()].reduce((sum, conns) => sum + conns.size, 0);
+  const publishers = [...streams].filter(stream => stream.authenticated).length - subscribers;
+
+  console.log(
+    `[STATS] publishers=${publishers} subscribers=${subscribers} sockets=${wsServer.clients.size}`
+    + ` in=${perSecond(counters.received)}/s (${perSecond(counters.receivedBytes / KB)}KB/s) out=${perSecond(counters.delivered)}/s`
+    + ` denied=${counters.denied} logins=${counters.logins} failedLogins=${counters.failedLogins} slowClients=${counters.slowClients}`
+    + ` tracked=${abuseDetector.trackedClients} retained=${store.retainedCount}`
+    + ` cpu=${((cpu.user + cpu.system) / 10000 / seconds).toFixed(1)}% rss=${mb(memory.rss)} heap=${mb(memory.heapUsed)} buffers=${mb(memory.arrayBuffers)}`
+    + ` maxPause=${Math.round(loopDelay.max / 1e6)}ms`
+  );
+  loopDelay.reset();
+  for (const key of Object.keys(counters) as (keyof typeof counters)[]) counters[key] = 0;
+}, MAINTENANCE_INTERVAL_MS);
+
+// Graceful shutdown
+let shuttingDown = false;
+function shutdown(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log('\n[SHUTDOWN] Closing MQTT broker...');
+  clearInterval(maintenance);
+  httpServer.close();
   abuseDetector.shutdown();
-  aedes.close(() => {
-    console.log('[SHUTDOWN] Broker closed');
-    process.exit(0);
-  });
-});
+  for (const stream of streams) {
+    // Publishers are about to reconnect, so do not announce them all as offline
+    if (stream.client) stream.client.will = null;
+    stream.closeReason ||= 'broker shutting down';
+    stream.closeDelayMs = 0;
+    stream.destroy();
+  }
+  console.log('[SHUTDOWN] Broker closed');
+  setTimeout(() => process.exit(0), 500);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
