@@ -14,17 +14,25 @@ export class ProxyTrust {
 
   /**
    * @param cidrs comma-separated addresses or CIDR ranges of the proxies in front of the broker
-   * @param useForwardedFor also read X-Forwarded-For when CF-Connecting-IP is missing
+   * @param useForwardedFor read X-Forwarded-For instead of CF-Connecting-IP
    */
   constructor(cidrs: string, private readonly useForwardedFor = false) {
     for (const entry of cidrs.split(',').map(part => part.trim()).filter(Boolean)) {
-      const [address, prefixText] = entry.split('/');
-      const version = isIP(normalizeAddress(address));
-      const prefix = prefixText === undefined ? (version === 6 ? 128 : 32) : Number(prefixText);
-      if (version === 0 || !Number.isInteger(prefix) || prefix < 0 || prefix > (version === 6 ? 128 : 32)) {
+      const parts = entry.split('/');
+      if (parts.length > 2) {
         throw new Error(`Invalid trusted proxy address or range: ${entry}`);
       }
-      this.trusted.addSubnet(normalizeAddress(address), prefix, version === 6 ? 'ipv6' : 'ipv4');
+      const [rawAddress, prefixText] = parts;
+      const address = normalizeAddress(rawAddress);
+      const version = isIP(address);
+      const maxPrefix = version === 6 ? 128 : 32;
+      const prefix = prefixText === undefined
+        ? maxPrefix
+        : (/^\d{1,3}$/.test(prefixText) ? Number(prefixText) : NaN);
+      if (version === 0 || !Number.isInteger(prefix) || prefix < 1 || prefix > maxPrefix) {
+        throw new Error(`Invalid trusted proxy address or range: ${entry}`);
+      }
+      this.trusted.addSubnet(address, prefix, version === 6 ? 'ipv6' : 'ipv4');
     }
   }
 
@@ -37,21 +45,14 @@ export class ProxyTrust {
 
   /**
    * The client's address. Forwarding headers count only when the TCP peer is a trusted
-   * proxy: CF-Connecting-IP (Cloudflare sets it and replaces any the client sent), then,
-   * if enabled, the rightmost X-Forwarded-For entry that is not a trusted proxy (the entry
-   * the nearest untrusted hop was seen as).
+   * proxy: by default CF-Connecting-IP (Cloudflare sets it and replaces any the client sent);
+   * when useForwardedFor is true, only the rightmost X-Forwarded-For entry that is not a
+   * trusted proxy (ignoring CF-Connecting-IP).
    */
   clientIP(peerAddress: string | undefined, headers: IncomingHttpHeaders): string {
     const peer = normalizeAddress(peerAddress || 'unknown');
     if (!this.isTrusted(peer)) {
       return peer;
-    }
-
-    const cloudflare = singleHeader(headers['cf-connecting-ip']);
-    if (cloudflare !== undefined) {
-      const address = normalizeAddress(cloudflare);
-      // A value that is not one address (e.g. two headers joined) is ignored
-      return isIP(address) ? address : peer;
     }
 
     if (this.useForwardedFor) {
@@ -61,6 +62,14 @@ export class ProxyTrust {
         if (!isIP(hops[i])) return peer;
         if (!this.isTrusted(hops[i])) return hops[i];
       }
+      return peer;
+    }
+
+    const cloudflare = singleHeader(headers['cf-connecting-ip']);
+    if (cloudflare !== undefined) {
+      const address = normalizeAddress(cloudflare);
+      // A value that is not one address (e.g. two headers joined) is ignored
+      return isIP(address) ? address : peer;
     }
 
     return peer;

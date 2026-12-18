@@ -4,9 +4,8 @@ import { createServer } from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { Aedes } from 'aedes';
 import type { AedesPublishPacket, Client } from 'aedes';
-import { getAirportInfo } from 'airport-utils';
 import { WebSocketServer } from 'ws';
-import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig, loadAddressLimitsConfig } from './config.js';
+import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig, loadAddressLimitsConfig, loadPublisherLimitsConfig } from './config.js';
 import { AbuseDetector } from './abuse-detector.js';
 import { Blocklist } from './blocklist.js';
 import { BlocklistHits, tokenClaims } from './blocklist-hits.js';
@@ -15,9 +14,12 @@ import { verifyAuthToken } from './auth-token.js';
 import type { AuthTokenPayload } from './auth-token.js';
 import { getClientIP } from './ip-utils.js';
 import { debug, printable } from './log.js';
+import { disconnectExpiredPublishers, purgeBlockedRetained } from './maintenance.js';
 import { MemoryStore } from './memory-store.js';
-import { NewKeyLimiter, TokenBuckets } from './publish-limits.js';
+import { KeyConnections, NewKeyLimiter, TokenBuckets } from './publish-limits.js';
 import { RateLimiter, rateLimitKey } from './rate-limiter.js';
+import { MAX_SUBSCRIPTIONS, MAX_TOPIC_LEVELS, checkPublishTopic, checkSubscribeTopic } from './topics.js';
+import type { PublishTopic } from './topics.js';
 import { WebSocketStream } from './websocket-stream.js';
 
 const KB = 1024;
@@ -42,8 +44,6 @@ const PUBLISH_BURST = 1000;
 const INTERNAL_INTERVAL_MS = 60000;
 const INTERNAL_MIN_INTERVAL_MS = 5000;
 
-const MAX_TOPIC_LENGTH = 256;
-const MAX_TOPIC_LEVELS = 8;
 const MAX_CACHED_TOPICS = 16;
 
 const MAINTENANCE_INTERVAL_MS = 60000;
@@ -54,28 +54,13 @@ const mqttConfig = loadMqttConfig();
 const abuseConfig = loadAbuseConfig();
 const subscriberConfig = loadSubscriberConfig();
 const addressLimits = loadAddressLimitsConfig();
+const publisherLimits = loadPublisherLimitsConfig();
 
 const WS_PORT = mqttConfig.wsPort;
 const HOST = mqttConfig.host;
 const EXPECTED_AUDIENCE = mqttConfig.expectedAudience;
 // Tokens issued further ahead than this are counted as from a device whose clock runs ahead
 const CLOCK_AHEAD_SECONDS = 300;
-
-// Helper function to validate IATA airport codes
-const knownLocations = new Map<string, boolean>();
-function isValidIATACode(code: string): boolean {
-  let valid = knownLocations.get(code);
-  if (valid === undefined) {
-    try {
-      getAirportInfo(code);
-      valid = true;
-    } catch {
-      valid = false;
-    }
-    knownLocations.set(code, valid); // At most 26^3 entries: callers check the format first
-  }
-  return valid;
-}
 
 // Client types
 enum ClientType {
@@ -90,19 +75,13 @@ enum SubscriberRole {
   LIMITED = 3          // All access but with hidden/sensitive data filtered
 }
 
-/** A publish topic that passed every check */
-interface PublishTopic {
-  topic: string;       // Normalized
-  location: string;
-  subtopic: string;
-}
-
 interface PublisherSession {
   type: ClientType.PUBLISHER;
   logPrefix: string;
   publicKey: string;
   tokenPayload: AuthTokenPayload;
   topics: Map<string, PublishTopic>;
+  subscriptions: Set<string>;
   internalSentAt: number;
   internalLocation: string;
 }
@@ -206,7 +185,7 @@ const store = new MemoryStore();
 const aedes = new Aedes({
   persistence: store,
   maxTopicLevels: MAX_TOPIC_LEVELS,
-  maxSubscriptions: 10000,
+  maxSubscriptions: MAX_SUBSCRIPTIONS,
   maxInflightInbound: 20,
 });
 await aedes.listen();
@@ -221,15 +200,22 @@ const blocklistHits = new BlocklistHits(process.env.BLOCKLIST_HITS_PATH?.trim() 
 
 // The one /internal topic that is retained for each publisher
 const internalTopics = new Map<string, string>();
-
-// Abuse detection
-const abuseDetector = new AbuseDetector(abuseConfig, publicKey => {
+function deleteInternalRetained(publicKey: string): void {
   const topic = internalTopics.get(publicKey);
   if (topic) {
     internalTopics.delete(publicKey);
     store.deleteRetained(topic);
   }
-});
+}
+
+// Track active connections per publisher public key
+const publisherActiveConnections = new KeyConnections<WebSocketStream>(publisherLimits.maxConnectionsPerKey);
+
+// Payloads silenced by abuse detection when enforcement is enabled
+const silencedPayloads = new WeakSet<Buffer>();
+
+// Abuse detection
+const abuseDetector = new AbuseDetector(abuseConfig, deleteInternalRetained);
 
 // Helper to get client identifier for logging
 function getClientLogPrefix(client: BrokerClient | null | undefined): string {
@@ -336,6 +322,17 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
     return false;
   }
 
+  // Check new-key quota before Ed25519 verification so over-limit addresses do not spend verify CPU.
+  // Read-only check here; the slot is only consumed after the token verifies.
+  const address = rateLimitKey(stream.clientIP);
+  const knownKey = Boolean(abuseDetector.getClientStats(publicKey));
+  if (!knownKey && !newKeyLimiter.canAllow(address, publicKey)) {
+    counters.newKeysRefused++;
+    failureRecorded.add(stream);
+    stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
+    return reject(`New public key ${publicKey.substring(0, 8)} refused: ${printable(address, 64)} already logged in with ${newKeyLimiter.maxPerWindow} new keys this hour (NEW_KEYS_PER_IP_PER_HOUR)`);
+  }
+
   const { payload, error } = verifyAuthToken(passwordStr, publicKey, { maxIatAheadSeconds: mqttConfig.maxIatAheadSeconds });
   if (!payload) {
     recordFailedLogin(stream);
@@ -348,24 +345,36 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
     return reject(`Invalid audience for ${publicKey.substring(0, 8)}: ${printable(payload.aud, 80)} (expected: ${EXPECTED_AUDIENCE})`);
   }
 
+  const clientId = `${publicKey}/${client.id}`;
+  const others = publisherActiveConnections.count(publicKey, clientId);
+  if (others >= publisherLimits.maxConnectionsPerKey) {
+    failureRecorded.add(stream);
+    stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
+    return reject(`Publisher connection limit exceeded (${publicKey.substring(0, 8)}, ${others}/${publisherLimits.maxConnectionsPerKey})`);
+  }
+
   // One address may log in with only so many keys the broker has not seen before. Keys it
   // already tracks (any that published within ABUSE_STATE_RETENTION_MS) always pass.
   // Not a failed login: that would block the address, and other observers behind it.
-  const address = rateLimitKey(stream.clientIP);
-  if (!abuseDetector.getClientStats(publicKey) && !newKeyLimiter.allow(address, publicKey)) {
+  if (!knownKey && !newKeyLimiter.allow(address, publicKey)) {
     counters.newKeysRefused++;
     failureRecorded.add(stream);
+    stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
     return reject(`New public key ${publicKey.substring(0, 8)} refused: ${printable(address, 64)} already logged in with ${newKeyLimiter.maxPerWindow} new keys this hour (NEW_KEYS_PER_IP_PER_HOUR)`);
   }
 
+  publisherActiveConnections.add(publicKey, stream);
+  stream.once('close', () => publisherActiveConnections.delete(publicKey, stream));
+
   const logPrefix = `[O:${publicKey.substring(0, 8)}]`;
-  client.id = `${publicKey}/${client.id}`;
+  client.id = clientId;
   client.session = {
     type: ClientType.PUBLISHER,
     logPrefix,
     publicKey,
     tokenPayload: payload,
     topics: new Map(),
+    subscriptions: new Set(),
     internalSentAt: 0,
     internalLocation: '',
   };
@@ -379,57 +388,6 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
   abuseDetector.recordConnection(publicKey, stream.clientIP);
 
   return true;
-}
-
-/** Check a publisher's topic. Returns the normalized topic, or why it is refused. */
-function checkPublishTopic(topic: string, publicKey: string): PublishTopic | string {
-  // Required format: meshcore/{IATA}/{PUBLIC_KEY}/subtopic
-  // Examples:
-  //   meshcore/SEA/ABCD1234.../packets
-  //   meshcore/SEA/ABCD1234.../status
-  if (!topic.startsWith('meshcore/')) {
-    return 'Publishers can only publish to meshcore/* topics';
-  }
-  if (/[+#\0]/.test(topic)) {
-    return 'Topic must not contain wildcards';
-  }
-  const topicParts = topic.split('/').map(part => part.trim());
-  if (topicParts.length < 4) {
-    return 'Topic must be meshcore/IATA/PUBKEY/subtopic format (4 parts required)';
-  }
-  if (topicParts.length > MAX_TOPIC_LEVELS || topic.length > MAX_TOPIC_LENGTH) {
-    return 'Topic is too long';
-  }
-
-  // "test" is a special region, normalized to lowercase. Others must be 3 uppercase letters.
-  let location = topicParts[1];
-  if (location === 'XXX') {
-    return 'XXX is a placeholder - please configure your actual IATA location code';
-  }
-  if (location.toLowerCase() === 'test') {
-    location = 'test';
-  } else if (!/^[A-Z]{3}$/.test(location)) {
-    return 'Location must be exactly 3 uppercase letters (e.g., SEA, PDX, BOS) or "test"';
-  } else if (!isValidIATACode(location)) {
-    return 'Location must be a valid IATA international airport code or "test"';
-  }
-
-  const topicPublicKey = topicParts[2].toUpperCase();
-  if (!/^[0-9A-F]{64}$/.test(topicPublicKey)) {
-    return 'Public key in topic must be 64 hex characters';
-  }
-  if (topicPublicKey !== publicKey) {
-    return 'Public key in topic must match authenticated public key';
-  }
-
-  // The broker writes /internal and admins write /serial/commands
-  const subtopic = topicParts.slice(3).join('/');
-  if (topicParts[3] === 'internal' || (topicParts[3] === 'serial' && subtopic !== 'serial/responses')) {
-    return `Publishers cannot publish to ${subtopic}`;
-  }
-
-  // Normalizing prevents duplicate topics with different casing (e.g., 7553b337... vs 7553B337...)
-  return { topic: `meshcore/${location}/${publicKey}/${subtopic}`, location, subtopic };
 }
 
 /** Publish the login details and trust state to the ADMIN-only /internal topic (contains PII) */
@@ -543,7 +501,11 @@ const addressAllowances = new TokenBuckets(addressLimits.publishRatePerIP, addre
 const newKeyLimiter = new NewKeyLimiter(addressLimits.newKeysPerIPPerHour);
 
 /** Returns why this publish is refused, or undefined if it is accepted */
-function checkPublisherPublish(session: PublisherSession, stream: WebSocketStream, packet: { topic: string; retain: boolean; payload: Buffer | string }): string | undefined {
+function checkPublisherPublish(
+  session: PublisherSession,
+  stream: WebSocketStream,
+  packet: { topic: string; retain: boolean; qos: 0 | 1 | 2; payload: Buffer | string },
+): string | undefined {
   // A sender that keeps going over its limit is disconnected. All the publishers behind
   // one address share that address's allowance.
   const address = rateLimitKey(stream.clientIP);
@@ -556,9 +518,18 @@ function checkPublisherPublish(session: PublisherSession, stream: WebSocketStrea
     return 'Publishing too fast';
   }
 
+  if (packet.qos === 2) {
+    return 'QoS 2 is not supported';
+  }
+
   // Publishers' messages are a live feed and are never retained. A retained "offline"
   // will or an old status would otherwise reach the ingestor when it restarts.
   packet.retain = false;
+
+  const payload = Buffer.isBuffer(packet.payload) ? packet.payload : Buffer.from(packet.payload);
+  if (payload.length > publisherLimits.publishMaxBytes) {
+    return `Payload too large (${payload.length} bytes, max ${publisherLimits.publishMaxBytes})`;
+  }
 
   // Publishers use the same few topics over and over
   let checked = session.topics.get(packet.topic);
@@ -572,13 +543,17 @@ function checkPublisherPublish(session: PublisherSession, stream: WebSocketStrea
   }
   packet.topic = checked.topic;
 
-  const payload = Buffer.isBuffer(packet.payload) ? packet.payload : Buffer.from(packet.payload);
-
   // serial/responses - payload is a JWT string (3 base64url parts), not JSON
   if (checked.subtopic === 'serial/responses') {
-    return /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(payload.toString('utf-8'))
-      ? undefined
-      : 'serial/responses payload must be a valid JWT';
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(payload.toString('utf-8'))) {
+      return 'serial/responses payload must be a valid JWT';
+    }
+    if (abuseConfig.enforcementEnabled && abuseDetector.shouldSilencePacket(session)) {
+      const silenced = Buffer.from(payload);
+      packet.payload = silenced;
+      silencedPayloads.add(silenced);
+    }
+    return undefined;
   }
 
   // Validate that the message contains origin_id matching the authenticated public key
@@ -595,11 +570,17 @@ function checkPublisherPublish(session: PublisherSession, stream: WebSocketStrea
     return 'origin_id must match authenticated public key';
   }
 
-  // Track with abuse detector (no enforcement, just tracking)
+  // Track with abuse detector; enforce only when ABUSE_ENFORCEMENT_ENABLED=true
   const state = abuseDetector.getClientStats(session.publicKey)
     ?? abuseDetector.initializeClient(session.publicKey, `v1_${session.publicKey}`, stream.clientIP);
-  abuseDetector.checkIataChange(state, checked.location);
-  abuseDetector.recordPacket(state, payload, message);
+  const iataAllowed = abuseDetector.checkIataChange(state, checked.location);
+  const packetAllowed = abuseDetector.recordPacket(state, payload, message);
+
+  if (abuseConfig.enforcementEnabled && abuseDetector.shouldSilencePacket(session, !iataAllowed || !packetAllowed)) {
+    const silenced = Buffer.from(payload);
+    packet.payload = silenced;
+    silencedPayloads.add(silenced);
+  }
 
   publishInternal(session, checked.location, state);
   return undefined;
@@ -645,24 +626,27 @@ aedes.authorizeSubscribe = (aedesClient, subscription, callback) => {
     return;
   }
 
-  // Subscriber clients can subscribe to any topic (they're listeners).
-  // authorizeForward decides what each role gets to see.
-  if (session.type === ClientType.SUBSCRIBER) {
-    debug(() => `${session.logPrefix} [AUTHZ] ✓ Subscribe authorized -> ${printable(subscription.topic)}`);
-    callback(null, subscription);
+  const isPublisher = session.type === ClientType.PUBLISHER;
+  const refused = checkSubscribeTopic(
+    subscription.topic,
+    isPublisher,
+    isPublisher ? session.publicKey : undefined,
+    isPublisher ? session.subscriptions : undefined,
+  );
+  if (refused) {
+    console.log(`${session.logPrefix} [AUTHZ] ✗ Subscribe denied (${session.type}) -> ${printable(subscription.topic)} (${refused})`);
+    callback(new Error(refused));
     return;
   }
 
-  // Publisher clients cannot subscribe (publish-only) - EXCEPT their own serial/commands topic
-  // for remote serial access. Topic format: meshcore/{IATA}/{PUBLIC_KEY}/serial/commands
-  const parts = subscription.topic.split('/');
-  if (parts.length === 5 && parts[0] === 'meshcore' && parts[3] === 'serial' && parts[4] === 'commands'
-      && parts[2].toUpperCase() === session.publicKey) {
-    callback(null, subscription);
-    return;
+  // Subscriber clients can subscribe to any valid topic (they're listeners).
+  // authorizeForward decides what each role gets to see.
+  if (isPublisher) {
+    session.subscriptions.add(subscription.topic);
+  } else {
+    debug(() => `${session.logPrefix} [AUTHZ] ✓ Subscribe authorized -> ${printable(subscription.topic)}`);
   }
-  console.log(`${session.logPrefix} [AUTHZ] ✗ Subscribe denied (publisher) -> ${printable(subscription.topic)}`);
-  callback(new Error('Publisher clients are publish-only'));
+  callback(null, subscription);
 };
 
 // Track last seen status timestamp per publisher to prevent race conditions
@@ -705,16 +689,22 @@ interface ForwardInfo {
   hiddenFields?: string[];
   message?: any;
   stale: boolean;
+  silenced: boolean;
   limitedPayload?: Buffer;
 }
 
 function getForwardInfo(topic: string, payload: Buffer | string): ForwardInfo {
+  const silenced = Buffer.isBuffer(payload) && silencedPayloads.has(payload);
   const info: ForwardInfo = {
     topic,
     payload,
     adminOnly: topic.startsWith('$SYS/') || topic.includes('/internal') || topic.includes('/serial/'),
     stale: false,
+    silenced,
   };
+  if (silenced) {
+    return info;
+  }
   const isStatus = topic.endsWith('/status');
   if (payload.length > 0 && (isStatus || topic.endsWith('/packets'))) {
     info.hiddenFields = isStatus ? STATUS_HIDDEN_FIELDS : PACKET_HIDDEN_FIELDS;
@@ -758,8 +748,8 @@ function getPacketForSession(session: PublisherSession | SubscriberSession, pack
   }
   const info = lastForward;
 
-  // Prevent stale status messages from overwriting newer ones
-  if (info.stale) {
+  // Drop silenced messages and stale status messages
+  if (info.silenced || info.stale) {
     return null;
   }
 
@@ -807,6 +797,15 @@ aedes.on('subscribe', (subscriptions, aedesClient) => {
   const client = aedesClient as unknown as BrokerClient;
   if (client?.session?.type === ClientType.SUBSCRIBER) {
     debug(() => `${getClientLogPrefix(client)} [SUBSCRIBE] ${subscriptions.map(s => printable(s.topic)).join(', ')}`);
+  }
+});
+
+aedes.on('unsubscribe', (unsubscriptions, aedesClient) => {
+  const client = aedesClient as unknown as BrokerClient;
+  if (client?.session?.type === ClientType.PUBLISHER) {
+    for (const topic of unsubscriptions) {
+      client.session.subscriptions.delete(topic);
+    }
   }
 });
 
@@ -910,8 +909,9 @@ httpServer.listen(WS_PORT, HOST, () => {
   }
   console.log('');
   console.log('Limits per client address (IPv6 per /64):');
-  console.log(`  connections: ${addressLimits.maxConnectionsPerIP}`);
+  console.log(`  connections: ${addressLimits.maxConnectionsPerIP} (per public key: ${publisherLimits.maxConnectionsPerKey})`);
   console.log(`  publish rate, all keys together: ${addressLimits.publishRatePerIP > 0 ? `${addressLimits.publishRatePerIP}/s, burst ${addressLimits.publishBurstPerIP}` : 'off'}`);
+  console.log(`  publish payload max bytes: ${publisherLimits.publishMaxBytes}`);
   console.log(`  new public keys per hour: ${addressLimits.newKeysPerIPPerHour > 0 ? addressLimits.newKeysPerIPPerHour : 'off'}`);
   console.log('');
   console.log('Ready to accept connections...');
@@ -923,13 +923,16 @@ function headerText(value: string | string[] | undefined): string | undefined {
   return text ? text.slice(0, 200) : undefined;
 }
 
-/** Close the connections of clients the blocklist now covers */
+/** Close the connections of clients the blocklist now covers, and clear retained /internal for blocked keys */
 function disconnectBlocked(): void {
   let closed = 0;
   for (const stream of streams) {
     const session = (stream.client as BrokerClient | undefined)?.session;
     const keyBlocked = session?.type === ClientType.PUBLISHER && blocklist.hasKey(session.publicKey);
     if (!keyBlocked && !blocklist.hasAddress(stream.clientIP)) continue;
+    if (keyBlocked) {
+      deleteInternalRetained(session.publicKey);
+    }
     debug(() => `${getClientLogPrefix(stream.client)} [BLOCKLIST] Disconnecting (${keyBlocked ? 'public key' : 'address'} is in the blocklist)`);
     blocklistHits.record({ kind: 'disconnected', key: session?.type === ClientType.PUBLISHER ? session.publicKey : undefined, ip: stream.clientIP, country: stream.country, userAgent: stream.userAgent });
     if (stream.client) stream.client.will = null;
@@ -941,6 +944,7 @@ function disconnectBlocked(): void {
     counters.blocked++;
     closed++;
   }
+  purgeBlockedRetained(internalTopics, key => blocklist.hasKey(key), topic => store.deleteRetained(topic));
   if (closed > 0) console.log(`[BLOCKLIST] Disconnected ${closed} client${closed === 1 ? '' : 's'}`);
 }
 
@@ -961,6 +965,9 @@ const maintenance = setInterval(() => {
   for (const [publicKey, { receivedAt }] of lastStatuses) {
     if (Date.now() - receivedAt > STATUS_MEMORY_MS) lastStatuses.delete(publicKey);
   }
+
+  // Disconnect publisher sessions whose login token has expired so they reconnect with a fresh one
+  disconnectExpiredPublishers(streams);
 
   const seconds = (Date.now() - lastMaintenance) / 1000;
   lastMaintenance = Date.now();

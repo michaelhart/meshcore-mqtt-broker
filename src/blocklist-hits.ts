@@ -1,4 +1,6 @@
 import { appendFile, rename, stat } from 'node:fs/promises';
+import { normalizeAddress } from './ip-utils.js';
+import { rateLimitKey } from './rate-limiter.js';
 
 /**
  * A record of every attempt the blocklist refused: which key, from which address, when,
@@ -61,25 +63,28 @@ export class BlocklistHits {
     private readonly log: (line: string) => void = console.log,
     private readonly now: () => number = Date.now,
     private readonly maxBytes = 100 * 1024 * 1024,
+    private readonly maxTracked = MAX_TRACKED,
   ) {}
 
   /** Records a refusal; returns true when a line is written for it */
   record(hit: BlocklistHit): boolean {
-    const id = `${hit.kind}|${hit.key ?? ''}|${hit.ip}`;
+    const addressKey = rateLimitKey(normalizeAddress(hit.ip));
+    const id = `${hit.kind}|${hit.key ?? ''}|${addressKey}`;
     const at = this.now();
     const last = this.lastWritten.get(id);
     if (last !== undefined && at - last < this.windowMs) {
+      if (!this.repeats.has(id) && this.repeats.size >= this.maxTracked) this.prune(at);
       this.repeats.set(id, (this.repeats.get(id) ?? 0) + 1);
       return false;
     }
     const repeated = this.repeats.get(id) ?? 0;
     this.repeats.delete(id);
-    if (this.lastWritten.size >= MAX_TRACKED) this.prune(at);
+    if (this.lastWritten.size >= this.maxTracked) this.prune(at);
     this.lastWritten.set(id, at);
 
-    const pair = `${hit.key ?? '-'}|${hit.ip}`;
+    const pair = `${hit.key ?? '-'}|${addressKey}`;
     if (!this.seenPairs.has(pair)) {
-      if (this.seenPairs.size >= MAX_TRACKED) this.seenPairs.clear();
+      if (this.seenPairs.size >= this.maxTracked) this.seenPairs.clear();
       this.seenPairs.add(pair);
       this.log(hit.key
         ? `[BLOCKLIST] Blocked key ${hit.key.substring(0, 8)} from ${hit.ip} (${hit.kind})`
@@ -97,14 +102,30 @@ export class BlocklistHits {
     return true;
   }
 
+  /** Number of repeat counters currently held in memory */
+  get trackedRepeats(): number {
+    return this.repeats.size;
+  }
+
   /** Resolves when every recorded line has been written (or failed) */
   async idle(): Promise<void> {
     while (this.writing || this.queue.length > 0) await new Promise(resolve => setTimeout(resolve, 5));
   }
 
   private prune(at: number): void {
-    for (const [id, when] of this.lastWritten) if (at - when >= this.windowMs) this.lastWritten.delete(id);
-    if (this.lastWritten.size >= MAX_TRACKED) this.lastWritten.clear();
+    for (const [id, when] of this.lastWritten) {
+      if (at - when >= this.windowMs) {
+        this.lastWritten.delete(id);
+        this.repeats.delete(id);
+      }
+    }
+    if (this.lastWritten.size >= this.maxTracked) {
+      this.lastWritten.clear();
+      this.repeats.clear();
+    }
+    if (this.repeats.size >= this.maxTracked) {
+      this.repeats.clear();
+    }
   }
 
   private async flush(): Promise<void> {

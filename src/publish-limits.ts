@@ -51,6 +51,23 @@ export class NewKeyLimiter {
   constructor(readonly maxPerWindow: number, readonly windowMs = 3600000) {}
 
   /**
+   * Read-only check: whether allow() would accept this key right now, without consuming a slot.
+   * Lets callers reject over-limit addresses before doing expensive verification.
+   */
+  canAllow(address: string, publicKey: string, now = Date.now()): boolean {
+    if (this.maxPerWindow <= 0) return true;
+    const keys = this.keysByAddress.get(address);
+    if (!keys) return true;
+    let active = 0;
+    for (const [key, firstSeen] of keys) {
+      if (now - firstSeen >= this.windowMs) continue;
+      if (key === publicKey) return true;
+      active++;
+    }
+    return active < this.maxPerWindow;
+  }
+
+  /**
    * Whether this address may log in with this new key. A key it already used in the
    * window is allowed again (reconnects do not count twice).
    */
@@ -92,5 +109,49 @@ export class NewKeyLimiter {
 
   get size(): number {
     return this.keysByAddress.size;
+  }
+}
+
+/** Concurrent connections open per key (e.g., per public key) */
+export class KeyConnections<T extends { client?: { id?: string } }> {
+  private active = new Map<string, Set<T>>();
+
+  constructor(readonly maxPerKey: number) {}
+
+  /** Connections open for this key, optionally excluding one that a same-clientId reconnect replaces */
+  count(key: string, excludeClientId?: string): number {
+    const conns = this.active.get(key);
+    if (!conns) return 0;
+    if (excludeClientId === undefined) return conns.size;
+    let others = 0;
+    for (const conn of conns) {
+      if (conn.client?.id !== excludeClientId) others++;
+    }
+    return others;
+  }
+
+  /** Whether adding a connection with clientId stays within the per-key limit */
+  canAdd(key: string, clientId: string, max = this.maxPerKey): boolean {
+    return this.count(key, clientId) < max;
+  }
+
+  add(key: string, conn: T): void {
+    let conns = this.active.get(key);
+    if (!conns) {
+      conns = new Set();
+      this.active.set(key, conns);
+    }
+    conns.add(conn);
+  }
+
+  delete(key: string, conn: T): void {
+    const conns = this.active.get(key);
+    if (!conns) return;
+    conns.delete(conn);
+    if (conns.size === 0) this.active.delete(key);
+  }
+
+  get keyCount(): number {
+    return this.active.size;
   }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { NewKeyLimiter, TokenBuckets } from '../src/publish-limits.js';
+import { KeyConnections, NewKeyLimiter, TokenBuckets } from '../src/publish-limits.js';
 import { rateLimitKey } from '../src/rate-limiter.js';
 
 const key = (n: number) => n.toString(16).toUpperCase().padStart(64, '0');
@@ -146,5 +146,52 @@ describe('NewKeyLimiter (new public keys per address per hour)', () => {
     assert.equal(limiter.size, 1);
     limiter.prune(HOUR + HOUR / 2);
     assert.equal(limiter.size, 0);
+  });
+
+  it('canAllow checks the limit without consuming a slot', () => {
+    const limiter = new NewKeyLimiter(2);
+    assert.equal(limiter.canAllow('203.0.113.7', key(1), 0), true);
+    assert.equal(limiter.canAllow('203.0.113.7', key(2), 0), true);
+    assert.equal(limiter.canAllow('203.0.113.7', key(3), 0), true);
+    assert.equal(limiter.count('203.0.113.7', 0), 0);
+    assert.equal(limiter.size, 0);
+
+    assert.equal(limiter.allow('203.0.113.7', key(1), 0), true);
+    assert.equal(limiter.allow('203.0.113.7', key(2), 0), true);
+    assert.equal(limiter.canAllow('203.0.113.7', key(3), 1000), false);
+    // Already-counted key may still reconnect
+    assert.equal(limiter.canAllow('203.0.113.7', key(1), 1000), true);
+    // Once window expires, canAllow opens up again
+    assert.equal(limiter.canAllow('203.0.113.7', key(3), HOUR), true);
+  });
+});
+
+describe('KeyConnections (concurrent connections per public key)', () => {
+  it('caps concurrent connections per key and allows same-clientId replacement', () => {
+    const conns = new KeyConnections<{ client: { id: string } }>(3);
+    const k = key(1);
+    const c1 = { client: { id: `${k}/a` } };
+    const c2 = { client: { id: `${k}/b` } };
+    const c3 = { client: { id: `${k}/c` } };
+
+    assert.equal(conns.canAdd(k, `${k}/a`), true);
+    conns.add(k, c1);
+    conns.add(k, c2);
+    conns.add(k, c3);
+
+    // 4th distinct clientId is over the limit
+    assert.equal(conns.canAdd(k, `${k}/d`), false);
+    assert.equal(conns.count(k, `${k}/d`), 3);
+    // Reconnecting with an existing clientId replaces it and stays under the limit
+    assert.equal(conns.canAdd(k, `${k}/a`), true);
+    assert.equal(conns.count(k, `${k}/a`), 2);
+    // Another key is unaffected
+    assert.equal(conns.canAdd(key(2), `${key(2)}/a`), true);
+
+    conns.delete(k, c1);
+    assert.equal(conns.canAdd(k, `${k}/d`), true);
+    conns.delete(k, c2);
+    conns.delete(k, c3);
+    assert.equal(conns.keyCount, 0);
   });
 });

@@ -682,17 +682,22 @@ export class AbuseDetector {
     return true;
   }
 
-  public shouldSilencePacket(client: any): boolean {
+  public shouldSilencePacket(client: { publicKey: string }, rejected = false): boolean {
+    if (!this.config.enforcementEnabled) {
+      return false;
+    }
+
     const publicKey = client.publicKey;
     const state = this.clients.get(publicKey);
-    
+
     if (!state) {
       return false;
     }
 
-    if (state.status === 'muted') {
+    if (state.status === 'muted' || rejected) {
       state.totalPacketsSilenced++;
       this.stats.totalPacketsSilenced++;
+      this.unsaved.add(publicKey);
       return true;
     }
 

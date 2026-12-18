@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  MAX_PUBLISHER_SUBSCRIPTIONS,
+  MAX_SUBSCRIPTIONS,
+  MAX_TOPIC_LENGTH,
+  checkPublishTopic,
+  checkSubscribeTopic,
+} from '../src/topics.js';
+
+const KEY = '7E7662676F7F0850A8A355BAAFBFC1EB7B4174C340442D7D7161C9474A2C9400';
+const OTHER_KEY = 'AB'.repeat(32);
+
+describe('checkPublishTopic', () => {
+  it('accepts packets, status, and serial/responses with valid IATA or test', () => {
+    assert.deepEqual(
+      checkPublishTopic(`meshcore/SEA/${KEY}/packets`, KEY),
+      { topic: `meshcore/SEA/${KEY}/packets`, location: 'SEA', subtopic: 'packets' },
+    );
+    assert.deepEqual(
+      checkPublishTopic(`meshcore/PDX/${KEY.toLowerCase()}/status`, KEY),
+      { topic: `meshcore/PDX/${KEY}/status`, location: 'PDX', subtopic: 'status' },
+    );
+    assert.deepEqual(
+      checkPublishTopic(`meshcore/TEST/${KEY}/serial/responses`, KEY),
+      { topic: `meshcore/test/${KEY}/serial/responses`, location: 'test', subtopic: 'serial/responses' },
+    );
+  });
+
+  it('rejects any subtopic outside packets, status, and serial/responses', () => {
+    for (const subtopic of [
+      'internal',
+      'x/internal',
+      'INTERNAL',
+      'serial/commands',
+      'x/serial/commands',
+      'serial',
+      'packets/extra',
+      'status/extra',
+      'other',
+      '',
+    ]) {
+      const res = checkPublishTopic(`meshcore/SEA/${KEY}/${subtopic}`, KEY);
+      assert.equal(typeof res, 'string', `expected ${subtopic} to be rejected`);
+    }
+  });
+
+  it('rejects invalid locations, keys, wildcards, control chars, and overly long topics', () => {
+    assert.equal(typeof checkPublishTopic(`meshcore/XXX/${KEY}/packets`, KEY), 'string');
+    assert.equal(typeof checkPublishTopic(`meshcore/sea/${KEY}/packets`, KEY), 'string');
+    assert.equal(typeof checkPublishTopic(`meshcore/QQQ/${KEY}/packets`, KEY), 'string');
+    assert.equal(typeof checkPublishTopic(`meshcore/SEA/${OTHER_KEY}/packets`, KEY), 'string');
+    assert.equal(typeof checkPublishTopic(`meshcore/SEA/${KEY}/packets\x00`, KEY), 'string');
+    assert.equal(typeof checkPublishTopic(`meshcore/SEA/${KEY}/packets\n`, KEY), 'string');
+    assert.equal(typeof checkPublishTopic(`meshcore/+/${KEY}/packets`, KEY), 'string');
+    assert.equal(typeof checkPublishTopic(`meshcore/${'A'.repeat(300)}/${KEY}/packets`, KEY), 'string');
+  });
+});
+
+describe('checkSubscribeTopic', () => {
+  it('allows normal subscriber wildcard filters and lowers maxSubscriptions', () => {
+    assert.ok(MAX_SUBSCRIPTIONS <= 200 && MAX_SUBSCRIPTIONS >= 50);
+    for (const filter of [
+      'meshcore/+/+/packets',
+      'meshcore/+/+/status',
+      'meshcore/+/+/internal',
+      'meshcore/+/+/serial/responses',
+      'meshcore/#',
+      '$SYS/#',
+    ]) {
+      assert.equal(checkSubscribeTopic(filter, false), undefined);
+    }
+  });
+
+  it('rejects topic filters longer than MAX_TOPIC_LENGTH or containing control/NUL chars', () => {
+    const tooLong = `meshcore/${'A'.repeat(MAX_TOPIC_LENGTH)}/packets`;
+    assert.equal(typeof checkSubscribeTopic(tooLong, false), 'string');
+    assert.equal(typeof checkSubscribeTopic(tooLong, true, KEY), 'string');
+
+    for (const bad of [
+      `meshcore/SEA/${KEY}/serial/commands\0`,
+      `meshcore/SEA/${KEY}/serial/commands\n`,
+      `meshcore/SEA\r/${KEY}/serial/commands`,
+      `meshcore/+/+/packets\x1f`,
+      `meshcore/+/+/packets\x7f`,
+    ]) {
+      assert.equal(typeof checkSubscribeTopic(bad, false), 'string');
+      assert.equal(typeof checkSubscribeTopic(bad, true, KEY), 'string');
+    }
+  });
+
+  it('validates publisher IATA segment and rejects non-serial/commands topics', () => {
+    assert.equal(checkSubscribeTopic(`meshcore/SEA/${KEY}/serial/commands`, true, KEY), undefined);
+    assert.equal(checkSubscribeTopic(`meshcore/test/${KEY}/serial/commands`, true, KEY), undefined);
+    assert.equal(checkSubscribeTopic(`meshcore/PDX/${KEY.toLowerCase()}/serial/commands`, true, KEY), undefined);
+
+    // Invalid IATA / placeholder / lowercase / oversized segment
+    assert.equal(typeof checkSubscribeTopic(`meshcore/XXX/${KEY}/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/QQQ/${KEY}/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/sea/${KEY}/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/${'X'.repeat(65000)}/${KEY}/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/+/${KEY}/serial/commands`, true, KEY), 'string');
+
+    // Wrong key or wrong topic
+    assert.equal(typeof checkSubscribeTopic(`meshcore/SEA/${OTHER_KEY}/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/SEA/${KEY}/packets`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic('meshcore/#', true, KEY), 'string');
+  });
+
+  it('caps publishers at MAX_PUBLISHER_SUBSCRIPTIONS (4) distinct subscriptions', () => {
+    assert.equal(MAX_PUBLISHER_SUBSCRIPTIONS, 4);
+    const held = new Set<string>();
+    const validTopics = [
+      `meshcore/SEA/${KEY}/serial/commands`,
+      `meshcore/PDX/${KEY}/serial/commands`,
+      `meshcore/BOS/${KEY}/serial/commands`,
+      `meshcore/test/${KEY}/serial/commands`,
+    ];
+    for (const topic of validTopics) {
+      assert.equal(checkSubscribeTopic(topic, true, KEY, held), undefined);
+      held.add(topic);
+    }
+    // Re-subscribing to an already-held filter still succeeds
+    assert.equal(checkSubscribeTopic(validTopics[0], true, KEY, held), undefined);
+    // 5th distinct filter is refused
+    assert.match(
+      checkSubscribeTopic(`meshcore/LAX/${KEY}/serial/commands`, true, KEY, held) ?? '',
+      /limit exceeded/i,
+    );
+  });
+});

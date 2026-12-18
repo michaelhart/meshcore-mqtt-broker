@@ -1,0 +1,451 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, describe, it } from 'node:test';
+import { WebSocket } from 'ws';
+
+const dir = mkdtempSync(join(tmpdir(), 'broker-int-test-'));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+function makeKeypair() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const pubHex = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex').toUpperCase();
+  const makeToken = (claims: Record<string, unknown> = {}) => {
+    const now = Math.floor(Date.now() / 1000);
+    const part = (v: object) => Buffer.from(JSON.stringify(v)).toString('base64url');
+    const signed = `${part({ alg: 'Ed25519', typ: 'JWT' })}.${part({
+      publicKey: pubHex,
+      aud: 'test.broker',
+      iat: now,
+      exp: now + 3600,
+      ...claims,
+    })}`;
+    return `${signed}.${sign(null, Buffer.from(signed), privateKey).toString('hex')}`;
+  };
+  return { pubHex, makeToken };
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('unexpected address')));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+// --- Minimal MQTT 3.1.1 wire helpers ---
+
+function encodeVarInt(len: number): Buffer {
+  const out: number[] = [];
+  do {
+    let byte = len % 128;
+    len = Math.floor(len / 128);
+    if (len > 0) byte |= 0x80;
+    out.push(byte);
+  } while (len > 0);
+  return Buffer.from(out);
+}
+
+function mqttStr(text: string): Buffer {
+  const b = Buffer.from(text, 'utf8');
+  const len = Buffer.alloc(2);
+  len.writeUInt16BE(b.length);
+  return Buffer.concat([len, b]);
+}
+
+function buildPacket(headerByte: number, body: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([headerByte]), encodeVarInt(body.length), body]);
+}
+
+function mqttConnect(clientId: string, username: string, password: string): Buffer {
+  const variable = Buffer.concat([
+    mqttStr('MQTT'),
+    Buffer.from([4, 0xc2, 0, 60]), // MQTT 3.1.1, clean=1, username=1, password=1, keepalive=60
+  ]);
+  const payload = Buffer.concat([mqttStr(clientId), mqttStr(username), mqttStr(password)]);
+  return buildPacket(0x10, Buffer.concat([variable, payload]));
+}
+
+function mqttSubscribe(packetId: number, topics: string[]): Buffer {
+  const idBuf = Buffer.alloc(2);
+  idBuf.writeUInt16BE(packetId);
+  const items = topics.map(t => Buffer.concat([mqttStr(t), Buffer.from([0])]));
+  return buildPacket(0x82, Buffer.concat([idBuf, ...items]));
+}
+
+function mqttPublish(topic: string, payload: Buffer | string, qos: 0 | 1 | 2 = 0, packetId = 1): Buffer {
+  const payloadBuf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+  const headerByte = 0x30 | (qos << 1);
+  const parts = [mqttStr(topic)];
+  if (qos > 0) {
+    const idBuf = Buffer.alloc(2);
+    idBuf.writeUInt16BE(packetId);
+    parts.push(idBuf);
+  }
+  parts.push(payloadBuf);
+  return buildPacket(headerByte, Buffer.concat(parts));
+}
+
+interface ParsedPacket {
+  type: number;
+  flags: number;
+  body: Buffer;
+}
+
+function parsePackets(buf: Buffer): { packets: ParsedPacket[]; rest: Buffer } {
+  const packets: ParsedPacket[] = [];
+  let offset = 0;
+  while (offset + 2 <= buf.length) {
+    const header = buf[offset];
+    let mult = 1;
+    let len = 0;
+    let pos = offset + 1;
+    let done = false;
+    while (pos < buf.length) {
+      const byte = buf[pos++];
+      len += (byte & 0x7f) * mult;
+      mult *= 128;
+      if ((byte & 0x80) === 0) {
+        done = true;
+        break;
+      }
+    }
+    if (!done || pos + len > buf.length) break;
+    packets.push({ type: header >> 4, flags: header & 0x0f, body: buf.subarray(pos, pos + len) });
+    offset = pos + len;
+  }
+  return { packets, rest: buf.subarray(offset) };
+}
+
+function decodePublish(pkt: ParsedPacket): { topic: string; payload: string } {
+  const qos = (pkt.flags >> 1) & 0x03;
+  const topicLen = pkt.body.readUInt16BE(0);
+  const topic = pkt.body.subarray(2, 2 + topicLen).toString('utf8');
+  const payloadStart = 2 + topicLen + (qos > 0 ? 2 : 0);
+  return { topic, payload: pkt.body.subarray(payloadStart).toString('utf8') };
+}
+
+class TestMqttClient {
+  private buf = Buffer.alloc(0);
+  private waiters: Array<(pkt: ParsedPacket) => boolean> = [];
+  private inbox: ParsedPacket[] = [];
+  closed = false;
+  private closeResolve!: () => void;
+  readonly onClose: Promise<void>;
+
+  constructor(private readonly ws: WebSocket) {
+    this.onClose = new Promise(resolve => { this.closeResolve = resolve; });
+    ws.on('message', (data: Buffer) => {
+      this.buf = Buffer.concat([this.buf, Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)]);
+      const { packets, rest } = parsePackets(this.buf);
+      this.buf = Buffer.from(rest);
+      for (const pkt of packets) {
+        const idx = this.waiters.findIndex(fn => fn(pkt));
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        else this.inbox.push(pkt);
+      }
+    });
+    ws.on('close', () => {
+      this.closed = true;
+      this.closeResolve();
+    });
+  }
+
+  static async connect(
+    port: number,
+    clientId: string,
+    username: string,
+    password: string,
+    headers: Record<string, string> = {},
+  ): Promise<{ client: TestMqttClient; connack: number }> {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`, { headers });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    const client = new TestMqttClient(ws);
+    ws.send(mqttConnect(clientId, username, password));
+    const pkt = await client.nextPacket(p => p.type === 2, 3000);
+    return { client, connack: pkt.body[1] };
+  }
+
+  send(data: Buffer): void {
+    this.ws.send(data);
+  }
+
+  nextPacket(predicate: (pkt: ParsedPacket) => boolean, timeoutMs = 2000): Promise<ParsedPacket> {
+    const existing = this.inbox.findIndex(predicate);
+    if (existing >= 0) {
+      return Promise.resolve(this.inbox.splice(existing, 1)[0]);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.indexOf(handler);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(new Error('Timed out waiting for MQTT packet'));
+      }, timeoutMs);
+      const handler = (pkt: ParsedPacket) => {
+        if (!predicate(pkt)) return false;
+        clearTimeout(timer);
+        resolve(pkt);
+        return true;
+      };
+      this.waiters.push(handler);
+    });
+  }
+
+  async subscribe(topics: string[], packetId = 1): Promise<number[]> {
+    this.send(mqttSubscribe(packetId, topics));
+    const suback = await this.nextPacket(p => p.type === 9, 2000);
+    return [...suback.body.subarray(2)];
+  }
+
+  async nextPublish(predicate: (msg: { topic: string; payload: string }) => boolean, timeoutMs = 2000) {
+    const pkt = await this.nextPacket(p => p.type === 3 && predicate(decodePublish(p)), timeoutMs);
+    return decodePublish(pkt);
+  }
+
+  close(): void {
+    this.ws.terminate();
+  }
+}
+
+let brokerIndex = 0;
+async function startBroker(envOverrides: Record<string, string> = {}): Promise<{ port: number; proc: ChildProcess; logs: string[]; stop: () => Promise<void> }> {
+  const port = await getFreePort();
+  const id = ++brokerIndex;
+  const logs: string[] = [];
+  const proc = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      MQTT_WS_PORT: String(port),
+      MQTT_HOST: '127.0.0.1',
+      AUTH_EXPECTED_AUDIENCE: 'test.broker',
+      SUBSCRIBER_MAX_CONNECTIONS_DEFAULT: '5',
+      SUBSCRIBER_1: 'admin:secret:1:5',
+      ABUSE_ENFORCEMENT_ENABLED: 'false',
+      ABUSE_DUPLICATE_WINDOW_SIZE: '100',
+      ABUSE_DUPLICATE_WINDOW_MS: '300000',
+      ABUSE_DUPLICATE_THRESHOLD: '10',
+      ABUSE_BUCKET_CAPACITY: '20',
+      ABUSE_BUCKET_REFILL_RATE: '3',
+      ABUSE_MAX_PACKET_SIZE: '255',
+      ABUSE_MAX_TOPICS_PER_DAY: '3',
+      ABUSE_ANOMALY_THRESHOLD: '10',
+      ABUSE_MAX_IATA_CHANGES_24H: '3',
+      ABUSE_TOPIC_HISTORY_SIZE: '50',
+      ABUSE_TOPIC_HISTORY_WINDOW_MS: '86400000',
+      ABUSE_PERSISTENCE_PATH: join(dir, `broker-${id}.db`),
+      ABUSE_PERSISTENCE_INTERVAL_MS: '300000',
+      BLOCKLIST_PATH: join(dir, `blocklist-${id}.txt`),
+      BLOCKLIST_HITS_PATH: join(dir, `hits-${id}.jsonl`),
+      ...envOverrides,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Broker failed to start:\n${logs.join('')}`)), 10_000);
+    const onData = (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      logs.push(text);
+      if (text.includes('Ready to accept connections')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    proc.stdout?.on('data', onData);
+    proc.stderr?.on('data', onData);
+    proc.once('exit', code => {
+      clearTimeout(timer);
+      reject(new Error(`Broker exited early with ${code}:\n${logs.join('')}`));
+    });
+  });
+
+  const stop = () => new Promise<void>(resolve => {
+    if (proc.exitCode !== null) return resolve();
+    proc.once('exit', () => resolve());
+    proc.kill('SIGTERM');
+    setTimeout(() => { proc.kill('SIGKILL'); resolve(); }, 3000).unref();
+  });
+
+  return { port, proc, logs, stop };
+}
+
+describe('Broker end-to-end limits and authorization', () => {
+  it('enforces topic/subscribe caps, payload size, QoS 2, connection cap per key, bounded /internal claims, and new-key check before verify', async () => {
+    const broker = await startBroker({
+      PUBLISH_MAX_BYTES: '512',
+      MAX_CONNECTIONS_PER_KEY: '3',
+      NEW_KEYS_PER_IP_PER_HOUR: '2',
+    });
+    const openClients: TestMqttClient[] = [];
+    try {
+      const { client: admin, connack: adminAck } = await TestMqttClient.connect(broker.port, 'ingestor', 'admin', 'secret', { 'cf-connecting-ip': '198.51.100.1' });
+      openClients.push(admin);
+      assert.equal(adminAck, 0);
+      const granted = await admin.subscribe([
+        'meshcore/+/+/packets',
+        'meshcore/+/+/status',
+        'meshcore/+/+/internal',
+        'meshcore/+/+/serial/responses',
+      ]);
+      assert.deepEqual(granted, [0, 0, 0, 0]);
+
+      // Publisher with valid JWT + extra claims + long client string -> allowed; /internal has allowlisted bounded claims only
+      const k1 = makeKeypair();
+      const { client: pub1, connack: pub1Ack } = await TestMqttClient.connect(
+        broker.port,
+        'obs-1',
+        `v1_${k1.pubHex}`,
+        k1.makeToken({
+          owner: 'owner-id',
+          email: 'obs@example.com',
+          client: 'c'.repeat(300),
+          extraClaim: 'dropped',
+        }),
+        { 'cf-connecting-ip': '203.0.113.10' },
+      );
+      openClients.push(pub1);
+      assert.equal(pub1Ack, 0);
+
+      const pktPayload = JSON.stringify({ origin_id: k1.pubHex, raw: '01020304' });
+      pub1.send(mqttPublish(`meshcore/SEA/${k1.pubHex}/packets`, pktPayload, 0));
+
+      const deliveredPkt = await admin.nextPublish(m => m.topic === `meshcore/SEA/${k1.pubHex}/packets`);
+      assert.equal(deliveredPkt.payload, pktPayload);
+
+      const internalMsg = await admin.nextPublish(m => m.topic === `meshcore/SEA/${k1.pubHex}/internal`);
+      const internalBody = JSON.parse(internalMsg.payload);
+      assert.deepEqual(Object.keys(internalBody.jwt_payload).sort(), ['aud', 'client', 'email', 'exp', 'iat', 'owner', 'publicKey']);
+      assert.equal(internalBody.jwt_payload.client.length, 200);
+      assert.equal(internalBody.jwt_payload.extraClaim, undefined);
+
+      // Publisher serial/responses allowed
+      pub1.send(mqttPublish(`meshcore/SEA/${k1.pubHex}/serial/responses`, 'aaa.bbb.ccc', 0));
+      const serialResp = await admin.nextPublish(m => m.topic === `meshcore/SEA/${k1.pubHex}/serial/responses`);
+      assert.equal(serialResp.payload, 'aaa.bbb.ccc');
+
+      // Publisher subscribe: up to 4 valid serial/commands filters allowed, 5th closes session
+      assert.deepEqual(await pub1.subscribe([`meshcore/SEA/${k1.pubHex}/serial/commands`], 10), [0]);
+      assert.deepEqual(await pub1.subscribe([`meshcore/PDX/${k1.pubHex}/serial/commands`], 11), [0]);
+      assert.deepEqual(await pub1.subscribe([`meshcore/BOS/${k1.pubHex}/serial/commands`], 12), [0]);
+      assert.deepEqual(await pub1.subscribe([`meshcore/test/${k1.pubHex}/serial/commands`], 13), [0]);
+      // 5th distinct subscription is denied (broker closes session)
+      pub1.send(mqttSubscribe(14, [`meshcore/LAX/${k1.pubHex}/serial/commands`]));
+      await new Promise(resolve => setTimeout(resolve, 150));
+      assert.ok(broker.logs.join('').includes('Publisher subscription limit exceeded'));
+
+      // Concurrent connections per key: 3 distinct clientIds allowed, 4th refused, same clientId replaces
+      const k2 = makeKeypair();
+      const token2 = k2.makeToken();
+      const p2a = await TestMqttClient.connect(broker.port, 'c1', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
+      const p2b = await TestMqttClient.connect(broker.port, 'c2', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
+      const p2c = await TestMqttClient.connect(broker.port, 'c3', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
+      openClients.push(p2a.client, p2b.client, p2c.client);
+      assert.equal(p2a.connack, 0);
+      assert.equal(p2b.connack, 0);
+      assert.equal(p2c.connack, 0);
+
+      // 4th distinct clientId refused
+      const p2d = await TestMqttClient.connect(broker.port, 'c4', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
+      openClients.push(p2d.client);
+      assert.equal(p2d.connack, 5);
+
+      // Reconnecting with existing clientId 'c1' succeeds
+      const p2aRetry = await TestMqttClient.connect(broker.port, 'c1', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
+      openClients.push(p2aRetry.client);
+      assert.equal(p2aRetry.connack, 0);
+
+      // Oversized payload (>512 bytes), QoS 2, and disallowed subtopic (/x/internal) are refused
+      p2b.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/packets`, JSON.stringify({ origin_id: k2.pubHex, pad: 'x'.repeat(600) }), 0));
+      p2c.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/packets`, JSON.stringify({ origin_id: k2.pubHex }), 2, 77));
+      p2aRetry.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/x/internal`, JSON.stringify({ origin_id: k2.pubHex }), 0));
+      await new Promise(resolve => setTimeout(resolve, 150));
+      const allLogs = broker.logs.join('');
+      assert.ok(allLogs.includes('Payload too large'));
+      assert.ok(allLogs.includes('QoS 2 is not supported'));
+      assert.ok(allLogs.includes('Publishers cannot publish to x/internal'));
+
+      // New-key limiter runs before Ed25519 verification:
+      // IP 203.0.113.30 logs in with 2 valid keys (hitting NEW_KEYS_PER_IP_PER_HOUR=2), then 3rd key with a bogus token
+      // is refused by NEW_KEYS_PER_IP_PER_HOUR rather than invalid signature
+      const nk1 = makeKeypair();
+      const nk2 = makeKeypair();
+      const nk3 = makeKeypair();
+      const r1 = await TestMqttClient.connect(broker.port, 'nk1', `v1_${nk1.pubHex}`, nk1.makeToken(), { 'cf-connecting-ip': '203.0.113.30' });
+      const r2 = await TestMqttClient.connect(broker.port, 'nk2', `v1_${nk2.pubHex}`, nk2.makeToken(), { 'cf-connecting-ip': '203.0.113.30' });
+      openClients.push(r1.client, r2.client);
+      assert.equal(r1.connack, 0);
+      assert.equal(r2.connack, 0);
+      const r3 = await TestMqttClient.connect(broker.port, 'nk3', `v1_${nk3.pubHex}`, 'not.a.jwt', { 'cf-connecting-ip': '203.0.113.30' });
+      openClients.push(r3.client);
+      assert.equal(r3.connack, 5);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.ok(broker.logs.join('').includes(`New public key ${nk3.pubHex.substring(0, 8)} refused`));
+    } finally {
+      for (const c of openClients) c.close();
+      await broker.stop();
+    }
+  });
+
+  it('silences abusive packets ONLY when ABUSE_ENFORCEMENT_ENABLED=true', async () => {
+    for (const enforced of [false, true]) {
+      const broker = await startBroker({
+        ABUSE_ENFORCEMENT_ENABLED: String(enforced),
+        ABUSE_BUCKET_CAPACITY: '2',
+        ABUSE_BUCKET_REFILL_RATE: '0.0001',
+      });
+      const openClients: TestMqttClient[] = [];
+      try {
+        const { client: admin } = await TestMqttClient.connect(broker.port, 'ingestor', 'admin', 'secret', { 'cf-connecting-ip': '198.51.100.1' });
+        openClients.push(admin);
+        await admin.subscribe(['meshcore/+/+/packets', 'meshcore/+/+/internal']);
+
+        const k = makeKeypair();
+        const { client: pub } = await TestMqttClient.connect(broker.port, 'pub', `v1_${k.pubHex}`, k.makeToken(), { 'cf-connecting-ip': '203.0.113.40' });
+        openClients.push(pub);
+
+        const received: number[] = [];
+        const targetTopic = `meshcore/SEA/${k.pubHex}/packets`;
+        for (let seq = 1; seq <= 4; seq++) {
+          pub.send(mqttPublish(targetTopic, JSON.stringify({ origin_id: k.pubHex, seq }), 0));
+        }
+
+        // Collect packets for 300ms
+        const deadline = Date.now() + 300;
+        while (Date.now() < deadline) {
+          try {
+            const msg = await admin.nextPublish(m => m.topic === targetTopic, Math.max(20, deadline - Date.now()));
+            received.push(JSON.parse(msg.payload).seq);
+          } catch {
+            break;
+          }
+        }
+
+        if (enforced) {
+          assert.deepEqual(received, [1, 2], 'packets 3 and 4 should be silenced when enforcement is enabled');
+        } else {
+          assert.deepEqual(received, [1, 2, 3, 4], 'all packets must pass when enforcement is disabled');
+        }
+      } finally {
+        for (const c of openClients) c.close();
+        await broker.stop();
+      }
+    }
+  });
+});

@@ -58,6 +58,16 @@ export function loadAddressLimitsConfig() {
   };
 }
 
+// Limits per publisher session/key
+export function loadPublisherLimitsConfig() {
+  return {
+    // Largest publish payload a publisher may send (bytes)
+    publishMaxBytes: optionalInteger('PUBLISH_MAX_BYTES', 16384, 1),
+    // Concurrent connections one public key may have open at a time
+    maxConnectionsPerKey: optionalInteger('MAX_CONNECTIONS_PER_KEY', 3, 1),
+  };
+}
+
 // Validate and load subscriber configuration
 export function loadSubscriberConfig() {
   validateRequiredEnvVars([

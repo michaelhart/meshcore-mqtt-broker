@@ -6,12 +6,20 @@ const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 /** Longest lifetime a token may have. Measured from iat, because some devices' clocks are wrong. */
 const MAX_TOKEN_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
 
+/** Largest raw auth token accepted (bytes/characters) */
+export const MAX_AUTH_TOKEN_LENGTH = 4096;
+
+/** Maximum character length stored for any allowlisted string claim */
+export const MAX_CLAIM_LENGTH = 200;
+
 export interface AuthTokenPayload {
   publicKey: string;
   iat: number;
   exp: number;
   aud?: string;
-  [claim: string]: unknown;
+  owner?: string;
+  email?: string;
+  client?: string;
 }
 
 export interface AuthTokenOptions {
@@ -41,6 +49,9 @@ function decodeJson(part: string): any {
  * WebAssembly module per login. That matters when every client reconnects at once.
  */
 export function verifyAuthToken(token: string, expectedPublicKey: string, options: AuthTokenOptions = {}): AuthTokenResult {
+  if (token.length > MAX_AUTH_TOKEN_LENGTH) {
+    return { error: 'token is too long' };
+  }
   const parts = token.split('.');
   if (parts.length !== 3) {
     return { error: 'malformed token' };
@@ -56,10 +67,15 @@ export function verifyAuthToken(token: string, expectedPublicKey: string, option
     return { error: 'malformed token' };
   }
 
-  if (header?.alg !== 'Ed25519' || header?.typ !== 'JWT') {
+  if (!header || typeof header !== 'object' || Array.isArray(header)
+      || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { error: 'malformed token' };
+  }
+  if (header.alg !== 'Ed25519' || header.typ !== 'JWT') {
     return { error: 'unsupported token type' };
   }
-  if (typeof payload?.publicKey !== 'string' || typeof payload.iat !== 'number' || !payload.iat) {
+  if (typeof payload.publicKey !== 'string' || typeof payload.iat !== 'number'
+      || !Number.isFinite(payload.iat) || payload.iat <= 0) {
     return { error: 'missing claims' };
   }
   if (payload.publicKey.toUpperCase() !== expectedPublicKey.toUpperCase()) {
@@ -67,8 +83,11 @@ export function verifyAuthToken(token: string, expectedPublicKey: string, option
   }
 
   const now = options.now ?? Math.floor(Date.now() / 1000);
-  if (typeof payload.exp !== 'number') {
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
     return { error: 'token has no expiry (exp)' };
+  }
+  if (payload.exp < payload.iat) {
+    return { error: 'token expiry is before issue time' };
   }
   if (now > payload.exp) {
     return { error: 'token expired' };
@@ -98,5 +117,20 @@ export function verifyAuthToken(token: string, expectedPublicKey: string, option
     return { error: 'invalid signature' };
   }
 
-  return { payload };
+  const sanitized: AuthTokenPayload = {
+    publicKey: payload.publicKey,
+    iat: payload.iat,
+    exp: payload.exp,
+  };
+  if (typeof payload.aud === 'string' && payload.aud.length <= MAX_CLAIM_LENGTH) {
+    sanitized.aud = payload.aud;
+  }
+  for (const field of ['owner', 'email', 'client'] as const) {
+    const value = payload[field];
+    if (typeof value === 'string') {
+      sanitized[field] = value.slice(0, MAX_CLAIM_LENGTH);
+    }
+  }
+
+  return { payload: sanitized };
 }

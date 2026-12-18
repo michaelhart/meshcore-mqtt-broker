@@ -51,8 +51,9 @@ describe('ProxyTrust.clientIP', () => {
     assert.equal(xff.clientIP('172.17.0.1', { 'x-forwarded-for': '203.0.113.7, junk' }), '172.17.0.1');
     // Only trusted hops: the proxy itself
     assert.equal(xff.clientIP('172.17.0.1', { 'x-forwarded-for': '127.0.0.1' }), '172.17.0.1');
-    // CF-Connecting-IP still comes first
-    assert.equal(xff.clientIP('172.17.0.1', { 'cf-connecting-ip': '198.51.100.9', 'x-forwarded-for': '203.0.113.7' }), '198.51.100.9');
+    // When TRUST_X_FORWARDED_FOR=true, CF-Connecting-IP is ignored (not preferred)
+    assert.equal(xff.clientIP('172.17.0.1', { 'cf-connecting-ip': '198.51.100.9', 'x-forwarded-for': '203.0.113.7' }), '203.0.113.7');
+    assert.equal(xff.clientIP('172.17.0.1', { 'cf-connecting-ip': '198.51.100.9' }), '172.17.0.1');
     // And an untrusted peer's header is still ignored
     assert.equal(xff.clientIP('203.0.113.50', { 'x-forwarded-for': '198.51.100.4' }), '203.0.113.50');
   });
@@ -71,7 +72,17 @@ describe('ProxyTrust.clientIP', () => {
   it('refuses an invalid trusted proxy setting', () => {
     assert.throws(() => new ProxyTrust('not-an-ip'));
     assert.throws(() => new ProxyTrust('10.0.0.0/33'));
+    assert.throws(() => new ProxyTrust('2001:db8::/129'));
     assert.throws(() => new ProxyTrust('10.0.0.0/abc'));
+    assert.throws(() => new ProxyTrust('127.0.0.1/'));
+    assert.throws(() => new ProxyTrust('::1/'));
+    assert.throws(() => new ProxyTrust('0.0.0.0/0'));
+    assert.throws(() => new ProxyTrust('::/0'));
+    assert.throws(() => new ProxyTrust('127.0.0.1/0'));
+    assert.throws(() => new ProxyTrust('10.0.0.0/ 8'));
+    assert.throws(() => new ProxyTrust('10.0.0.0/+8'));
+    assert.throws(() => new ProxyTrust('10.0.0.0/-1'));
+    assert.throws(() => new ProxyTrust('10.0.0.0/8/8'));
   });
 });
 
