@@ -526,10 +526,6 @@ function checkPublisherPublish(
     return 'Publishing too fast';
   }
 
-  if (packet.qos === 2) {
-    return 'QoS 2 is not supported';
-  }
-
   // Publishers' messages are a live feed and are never retained. A retained "offline"
   // will or an old status would otherwise reach the ingestor when it restarts.
   packet.retain = false;

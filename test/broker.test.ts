@@ -386,14 +386,14 @@ describe('Broker end-to-end limits and authorization', () => {
       const evictionLogs = broker.logs.join('').split('\n').filter(l => l.includes('Closed 1 oldest connection'));
       assert.equal(evictionLogs.length, 1);
 
-      // Oversized payload (>512 bytes), QoS 2, and disallowed subtopic (/x/internal) are refused
+      // Oversized payload (>512 bytes) and disallowed subtopic (/x/internal) are refused; QoS 2 is accepted (some observers publish with it)
       p2c.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/packets`, JSON.stringify({ origin_id: k2.pubHex, pad: 'x'.repeat(600) }), 0));
       p2d.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/packets`, JSON.stringify({ origin_id: k2.pubHex }), 2, 77));
       p2e.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/x/internal`, JSON.stringify({ origin_id: k2.pubHex }), 0));
       await new Promise(resolve => setTimeout(resolve, 150));
       const allLogs = broker.logs.join('');
       assert.ok(allLogs.includes('Payload too large'));
-      assert.ok(allLogs.includes('QoS 2 is not supported'));
+      assert.ok(!allLogs.includes('QoS 2 is not supported'));
       assert.ok(allLogs.includes('Publishers cannot publish to x/internal'));
 
       // New-key limiter runs before Ed25519 verification:
