@@ -30,6 +30,26 @@ export function loadMqttConfig() {
   };
 }
 
+/** An optional whole-number setting. A value that is not one stops the broker, like a missing required one. */
+function optionalInteger(name: string, defaultValue: number, min = 0): number {
+  const text = process.env[name]?.trim();
+  if (!text) return defaultValue;
+  const value = Number(text);
+  if (!Number.isInteger(value) || value < min) {
+    console.error(`FATAL: ${name} must be a whole number of at least ${min} (got "${text}")`);
+    process.exit(1);
+  }
+  return value;
+}
+
+// Limits per client address (IPv6 addresses count per /64)
+export function loadAddressLimitsConfig() {
+  return {
+    // Connections one address may have open at a time, publishers and subscribers alike
+    maxConnectionsPerIP: optionalInteger('MAX_CONNECTIONS_PER_IP', 100, 1),
+  };
+}
+
 // Validate and load subscriber configuration
 export function loadSubscriberConfig() {
   validateRequiredEnvVars([

@@ -79,6 +79,8 @@ SUBSCRIBER_3=monitor:yet-another-password:3
 
 **Sessions**: The broker carries a live feed. Every session is a clean session, so nothing is queued for clients that are disconnected. A subscriber that falls more than 32 MB behind is disconnected.
 
+**Client addresses**: Limits count connections by client address. A connection may name another client address (`CF-Connecting-IP`) only if it comes from an address in `TRUSTED_PROXIES` (default: this machine and Docker's bridge networks, `127.0.0.0/8,::1/128,172.16.0.0/12`). Set it to the address your proxy or Cloudflare Tunnel connects from. Anything else is counted by its own address, private networks included. `X-Forwarded-For` is only read with `TRUST_X_FORWARDED_FOR=true`, and then its rightmost entry that is not a trusted proxy.
+
 **Logging**: The broker logs logins, disconnects, refusals and a `[STATS]` line every minute. Set `LOG_LEVEL=debug` to also log every message.
 
 ## Installation

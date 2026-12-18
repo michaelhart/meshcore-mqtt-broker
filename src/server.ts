@@ -6,12 +6,12 @@ import { Aedes } from 'aedes';
 import type { AedesPublishPacket, Client } from 'aedes';
 import { getAirportInfo } from 'airport-utils';
 import { WebSocketServer } from 'ws';
-import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig } from './config.js';
+import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig, loadAddressLimitsConfig } from './config.js';
 import { AbuseDetector } from './abuse-detector.js';
 import type { ClientTrustState } from './abuse-detector.js';
 import { verifyAuthToken } from './auth-token.js';
 import type { AuthTokenPayload } from './auth-token.js';
-import { getClientIP, isTrustedAddress } from './ip-utils.js';
+import { getClientIP } from './ip-utils.js';
 import { debug, printable } from './log.js';
 import { MemoryStore } from './memory-store.js';
 import { RateLimiter, rateLimitKey } from './rate-limiter.js';
@@ -29,9 +29,6 @@ const SUBSCRIBER_BATCH_MS = 10;
 // Wait this long before closing the socket of an ended session, so a client that
 // will fail again right away does not reconnect in a tight loop
 const SESSION_CLOSE_DELAY_MS = 30000;
-
-// Connections one public address may have open at a time
-const MAX_CONNECTIONS_PER_ADDRESS = 100;
 
 // Messages one publisher may send: a steady rate, and a burst for a backlog
 const PUBLISH_RATE_PER_SECOND = 50;
@@ -52,6 +49,7 @@ const STATUS_MEMORY_MS = 24 * 60 * 60 * 1000;
 const mqttConfig = loadMqttConfig();
 const abuseConfig = loadAbuseConfig();
 const subscriberConfig = loadSubscriberConfig();
+const addressLimits = loadAddressLimitsConfig();
 
 const WS_PORT = mqttConfig.wsPort;
 const HOST = mqttConfig.host;
@@ -803,10 +801,11 @@ wsServer.on('connection', (ws, req) => {
     return;
   }
 
-  // Private addresses are our own services, or a proxy that does not name the client
+  // Every address counts, the proxies' own included: a connection that a trusted proxy
+  // does not name a client for (such as our own ingestor) counts against the proxy.
   const addressKey = rateLimitKey(clientIP);
   const open = connectionsByAddress.get(addressKey) || 0;
-  if (open >= MAX_CONNECTIONS_PER_ADDRESS && !isTrustedAddress(clientIP)) {
+  if (open >= addressLimits.maxConnectionsPerIP) {
     debug(() => `[RATE_LIMIT] Too many connections from ${printable(clientIP, 64)}`);
     ws.terminate();
     return;
