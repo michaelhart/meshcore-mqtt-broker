@@ -14,6 +14,7 @@ import type { AuthTokenPayload } from './auth-token.js';
 import { getClientIP } from './ip-utils.js';
 import { debug, printable } from './log.js';
 import { MemoryStore } from './memory-store.js';
+import { NewKeyLimiter, TokenBuckets } from './publish-limits.js';
 import { RateLimiter, rateLimitKey } from './rate-limiter.js';
 import { WebSocketStream } from './websocket-stream.js';
 
@@ -30,7 +31,8 @@ const SUBSCRIBER_BATCH_MS = 10;
 // will fail again right away does not reconnect in a tight loop
 const SESSION_CLOSE_DELAY_MS = 30000;
 
-// Messages one publisher may send: a steady rate, and a burst for a backlog
+// Messages one public key may send: a steady rate, and a burst for a backlog.
+// Client addresses have limits of their own (see loadAddressLimitsConfig).
 const PUBLISH_RATE_PER_SECOND = 50;
 const PUBLISH_BURST = 1000;
 
@@ -186,7 +188,11 @@ if (subscriberUsers.size === 0) {
 }
 
 // Counters for the periodic status line
-const counters = { received: 0, receivedBytes: 0, denied: 0, delivered: 0, logins: 0, failedLogins: 0, slowClients: 0 };
+const counters = {
+  received: 0, receivedBytes: 0, denied: 0, delivered: 0, logins: 0, failedLogins: 0, slowClients: 0,
+  addressLimited: 0, // Messages refused because the sender's address went over its limit
+  newKeysRefused: 0, // Logins refused because the address used too many new public keys this hour
+};
 const streams = new Set<WebSocketStream>();
 
 // Create Aedes MQTT broker
@@ -316,6 +322,16 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
   if (EXPECTED_AUDIENCE && payload.aud !== EXPECTED_AUDIENCE) {
     recordFailedLogin(stream);
     return reject(`Invalid audience for ${publicKey.substring(0, 8)}: ${printable(payload.aud, 80)} (expected: ${EXPECTED_AUDIENCE})`);
+  }
+
+  // One address may log in with only so many keys the broker has not seen before. Keys it
+  // already tracks (any that published within ABUSE_STATE_RETENTION_MS) always pass.
+  // Not a failed login: that would block the address, and other observers behind it.
+  const address = rateLimitKey(stream.clientIP);
+  if (!abuseDetector.getClientStats(publicKey) && !newKeyLimiter.allow(address, publicKey)) {
+    counters.newKeysRefused++;
+    failureRecorded.add(stream);
+    return reject(`New public key ${publicKey.substring(0, 8)} refused: ${printable(address, 64)} already logged in with ${newKeyLimiter.maxPerWindow} new keys this hour (NEW_KEYS_PER_IP_PER_HOUR)`);
   }
 
   const logPrefix = `[O:${publicKey.substring(0, 8)}]`;
@@ -495,27 +511,23 @@ function checkSubscriberPublish(session: SubscriberSession, packet: { topic: str
 }
 
 // Messages each publisher has left to send, shared by all its connections
-const publishAllowances = new Map<string, { messages: number; updatedAt: number }>();
-
-function spendPublishAllowance(publicKey: string): boolean {
-  const now = Date.now();
-  let allowance = publishAllowances.get(publicKey);
-  if (!allowance) {
-    allowance = { messages: PUBLISH_BURST, updatedAt: now };
-    publishAllowances.set(publicKey, allowance);
-  }
-  const earned = (now - allowance.updatedAt) / 1000 * PUBLISH_RATE_PER_SECOND;
-  allowance.messages = Math.min(PUBLISH_BURST, allowance.messages + earned);
-  allowance.updatedAt = now;
-  if (allowance.messages < 1) return false;
-  allowance.messages -= 1;
-  return true;
-}
+const publishAllowances = new TokenBuckets(PUBLISH_RATE_PER_SECOND, PUBLISH_BURST);
+// Messages each address has left to send, shared by all the publishers behind it
+const addressAllowances = new TokenBuckets(addressLimits.publishRatePerIP, addressLimits.publishBurstPerIP);
+// Public keys new to this broker that each address logged in with this hour
+const newKeyLimiter = new NewKeyLimiter(addressLimits.newKeysPerIPPerHour);
 
 /** Returns why this publish is refused, or undefined if it is accepted */
 function checkPublisherPublish(session: PublisherSession, stream: WebSocketStream, packet: { topic: string; retain: boolean; payload: Buffer | string }): string | undefined {
-  // A sender that keeps flooding is disconnected
-  if (!spendPublishAllowance(session.publicKey)) {
+  // A sender that keeps going over its limit is disconnected. All the publishers behind
+  // one address share that address's allowance.
+  const address = rateLimitKey(stream.clientIP);
+  if (!addressAllowances.spend(address)) {
+    counters.addressLimited++;
+    return `Publishing too fast from ${printable(address, 64)}: over ${addressAllowances.ratePerSecond}/s`
+      + ` (burst ${addressAllowances.burst}) for all keys together (PUBLISH_RATE_PER_IP)`;
+  }
+  if (!publishAllowances.spend(session.publicKey)) {
     return 'Publishing too fast';
   }
 
@@ -860,6 +872,11 @@ httpServer.listen(WS_PORT, HOST, () => {
     console.log(`       - Token audience must be: ${EXPECTED_AUDIENCE}`);
   }
   console.log('');
+  console.log('Limits per client address (IPv6 per /64):');
+  console.log(`  connections: ${addressLimits.maxConnectionsPerIP}`);
+  console.log(`  publish rate, all keys together: ${addressLimits.publishRatePerIP > 0 ? `${addressLimits.publishRatePerIP}/s, burst ${addressLimits.publishBurstPerIP}` : 'off'}`);
+  console.log(`  new public keys per hour: ${addressLimits.newKeysPerIPPerHour > 0 ? addressLimits.newKeysPerIPPerHour : 'off'}`);
+  console.log('');
   console.log('Ready to accept connections...');
 });
 
@@ -872,10 +889,9 @@ let lastMaintenance = Date.now();
 const maintenance = setInterval(() => {
   rateLimiter.prune();
 
-  // A full allowance is the same as none recorded
-  for (const [publicKey, { updatedAt }] of publishAllowances) {
-    if (Date.now() - updatedAt > PUBLISH_BURST / PUBLISH_RATE_PER_SECOND * 1000) publishAllowances.delete(publicKey);
-  }
+  publishAllowances.prune();
+  addressAllowances.prune();
+  newKeyLimiter.prune();
   for (const [publicKey, { receivedAt }] of lastStatuses) {
     if (Date.now() - receivedAt > STATUS_MEMORY_MS) lastStatuses.delete(publicKey);
   }
@@ -894,6 +910,7 @@ const maintenance = setInterval(() => {
     `[STATS] publishers=${publishers} subscribers=${subscribers} sockets=${wsServer.clients.size}`
     + ` in=${perSecond(counters.received)}/s (${perSecond(counters.receivedBytes / KB)}KB/s) out=${perSecond(counters.delivered)}/s`
     + ` denied=${counters.denied} logins=${counters.logins} failedLogins=${counters.failedLogins} slowClients=${counters.slowClients}`
+    + ` addressLimited=${counters.addressLimited} newKeysRefused=${counters.newKeysRefused}`
     + ` tracked=${abuseDetector.trackedClients} retained=${store.retainedCount}`
     + ` cpu=${((cpu.user + cpu.system) / 10000 / seconds).toFixed(1)}% rss=${mb(memory.rss)} heap=${mb(memory.heapUsed)} buffers=${mb(memory.arrayBuffers)}`
     + ` maxPause=${Math.round(loopDelay.max / 1e6)}ms`

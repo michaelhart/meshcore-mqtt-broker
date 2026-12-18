@@ -81,6 +81,8 @@ SUBSCRIBER_3=monitor:yet-another-password:3
 
 **Client addresses**: Limits count connections by client address. A connection may name another client address (`CF-Connecting-IP`) only if it comes from an address in `TRUSTED_PROXIES` (default: this machine and Docker's bridge networks, `127.0.0.0/8,::1/128,172.16.0.0/12`). Set it to the address your proxy or Cloudflare Tunnel connects from. Anything else is counted by its own address, private networks included. `X-Forwarded-For` is only read with `TRUST_X_FORWARDED_FOR=true`, and then its rightmost entry that is not a trusted proxy.
 
+**Publish limits**: Each public key may publish 50 messages/s (burst 1000). In addition, every publisher behind one client address (IPv6: per /64) also shares `PUBLISH_RATE_PER_IP` (default 50/s, burst `PUBLISH_BURST_PER_IP` 5000), and one address may log in with at most `NEW_KEYS_PER_IP_PER_HOUR` (default 20) public keys the broker has not seen before. One address may have `MAX_CONNECTIONS_PER_IP` (default 100) connections open. See `.env.example`.
+
 **Logging**: The broker logs logins, disconnects, refusals and a `[STATS]` line every minute. Set `LOG_LEVEL=debug` to also log every message.
 
 ## Installation

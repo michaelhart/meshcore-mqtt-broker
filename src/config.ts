@@ -15,6 +15,18 @@ function validateRequiredEnvVars(vars: string[]): void {
   }
 }
 
+/** An optional whole-number setting. A value that is not one stops the broker, like a missing required one. */
+function optionalInteger(name: string, defaultValue: number, min = 0): number {
+  const text = process.env[name]?.trim();
+  if (!text) return defaultValue;
+  const value = Number(text);
+  if (!Number.isInteger(value) || value < min) {
+    console.error(`FATAL: ${name} must be a whole number of at least ${min} (got "${text}")`);
+    process.exit(1);
+  }
+  return value;
+}
+
 // Validate and load MQTT configuration
 export function loadMqttConfig() {
   validateRequiredEnvVars([
@@ -30,23 +42,17 @@ export function loadMqttConfig() {
   };
 }
 
-/** An optional whole-number setting. A value that is not one stops the broker, like a missing required one. */
-function optionalInteger(name: string, defaultValue: number, min = 0): number {
-  const text = process.env[name]?.trim();
-  if (!text) return defaultValue;
-  const value = Number(text);
-  if (!Number.isInteger(value) || value < min) {
-    console.error(`FATAL: ${name} must be a whole number of at least ${min} (got "${text}")`);
-    process.exit(1);
-  }
-  return value;
-}
-
 // Limits per client address (IPv6 addresses count per /64)
 export function loadAddressLimitsConfig() {
   return {
     // Connections one address may have open at a time, publishers and subscribers alike
     maxConnectionsPerIP: optionalInteger('MAX_CONNECTIONS_PER_IP', 100, 1),
+    // Messages per second all publishers behind one address may send together (0 = no limit),
+    // and the burst they may send at once, e.g. backlogs after a reconnect
+    publishRatePerIP: optionalInteger('PUBLISH_RATE_PER_IP', 50),
+    publishBurstPerIP: optionalInteger('PUBLISH_BURST_PER_IP', 5000, 1),
+    // Public keys this broker does not know yet that one address may log in with per hour (0 = no limit)
+    newKeysPerIPPerHour: optionalInteger('NEW_KEYS_PER_IP_PER_HOUR', 20),
   };
 }
 
