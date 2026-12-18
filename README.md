@@ -83,6 +83,8 @@ SUBSCRIBER_3=monitor:yet-another-password:3
 
 **Publish limits**: Each public key may publish 50 messages/s (burst 1000). In addition, every publisher behind one client address (IPv6: per /64) also shares `PUBLISH_RATE_PER_IP` (default 50/s, burst `PUBLISH_BURST_PER_IP` 5000), and one address may log in with at most `NEW_KEYS_PER_IP_PER_HOUR` (default 20) public keys the broker has not seen before. One address may have `MAX_CONNECTIONS_PER_IP` (default 100) connections open. See `.env.example`.
 
+**Blocklist**: Public keys and client addresses listed in `BLOCKLIST_PATH` (default `/data/blocklist.txt`, one key, address or CIDR range per line, `#` for comments) are refused, and connected clients the list covers are disconnected. The file is checked for changes every minute, and a missing file blocks nothing. Refusals are logged with `LOG_LEVEL=debug` and counted as `blocked=` in the `[STATS]` line.
+
 **Logging**: The broker logs logins, disconnects, refusals and a `[STATS]` line every minute. Set `LOG_LEVEL=debug` to also log every message.
 
 ## Installation

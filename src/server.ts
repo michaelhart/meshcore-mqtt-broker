@@ -8,6 +8,7 @@ import { getAirportInfo } from 'airport-utils';
 import { WebSocketServer } from 'ws';
 import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig, loadAddressLimitsConfig } from './config.js';
 import { AbuseDetector } from './abuse-detector.js';
+import { Blocklist } from './blocklist.js';
 import type { ClientTrustState } from './abuse-detector.js';
 import { verifyAuthToken } from './auth-token.js';
 import type { AuthTokenPayload } from './auth-token.js';
@@ -195,6 +196,7 @@ const counters = {
   addressLimited: 0, // Messages refused because the sender's address went over its limit
   newKeysRefused: 0, // Logins refused because the address used too many new public keys this hour
   clockAhead: 0,     // Accepted logins whose token iat was over CLOCK_AHEAD_SECONDS ahead of ours
+  blocked: 0,        // Connections and logins refused, and clients disconnected, by the blocklist
 };
 const streams = new Set<WebSocketStream>();
 
@@ -210,6 +212,9 @@ await aedes.listen();
 
 // Rate limiting for failed connections
 const rateLimiter = new RateLimiter(60000, 10, 300000);
+
+// Public keys and client addresses listed in BLOCKLIST_PATH, read again when the file changes
+const blocklist = new Blocklist(process.env.BLOCKLIST_PATH?.trim() || '/data/blocklist.txt');
 
 // The one /internal topic that is retained for each publisher
 const internalTopics = new Map<string, string>();
@@ -236,6 +241,8 @@ function samePassword(given: string, expected: string): boolean {
 
 // Connections that need no (further) failure recorded when they close
 const failureRecorded = new WeakSet<WebSocketStream>();
+// Connections refused or closed because of the blocklist, logged at debug level only
+const blocklisted = new WeakSet<WebSocketStream>();
 
 function recordFailedLogin(stream: WebSocketStream): void {
   counters.failedLogins++;
@@ -313,6 +320,16 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
   if (!usernameStr.startsWith('v1_') || !/^[0-9A-F]{64}$/.test(publicKey)) {
     recordFailedLogin(stream);
     return reject(`Invalid username format: ${printable(usernameStr, 80)}`);
+  }
+
+  // Refused before the token is checked, and not counted as a failed login
+  if (blocklist.hasKey(publicKey)) {
+    counters.blocked++;
+    failureRecorded.add(stream);
+    blocklisted.add(stream);
+    stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
+    debug(() => `${getClientLogPrefix(client)} [AUTH] ✗ Public key ${publicKey.substring(0, 8)} is in the blocklist`);
+    return false;
   }
 
   const { payload, error } = verifyAuthToken(passwordStr, publicKey, { maxIatAheadSeconds: mqttConfig.maxIatAheadSeconds });
@@ -817,6 +834,13 @@ wsServer.on('connection', (ws, req) => {
     return;
   }
 
+  if (blocklist.hasAddress(clientIP)) {
+    counters.blocked++;
+    debug(() => `[BLOCKLIST] Rejecting connection from ${printable(clientIP, 64)}`);
+    ws.terminate();
+    return;
+  }
+
   // Every address counts, the proxies' own included: a connection that a trusted proxy
   // does not name a client for (such as our own ingestor) counts against the proxy.
   const addressKey = rateLimitKey(clientIP);
@@ -850,7 +874,9 @@ wsServer.on('connection', (ws, req) => {
     const client = stream.client as BrokerClient | undefined;
     const seconds = Math.round((Date.now() - connectedAt) / 1000);
     const reason = stream.closeReason || (client?._disconnected ? 'client disconnected' : 'session ended');
-    console.log(`${getClientLogPrefix(client)} [CLIENT] Disconnected after ${seconds}s (${reason})`);
+    const line = `${getClientLogPrefix(client)} [CLIENT] Disconnected after ${seconds}s (${reason})`;
+    if (blocklisted.has(stream)) debug(() => line);
+    else console.log(line);
   });
 
   // Pass the stream to Aedes
@@ -884,6 +910,28 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log('Ready to accept connections...');
 });
 
+/** Close the connections of clients the blocklist now covers */
+function disconnectBlocked(): void {
+  let closed = 0;
+  for (const stream of streams) {
+    const session = (stream.client as BrokerClient | undefined)?.session;
+    const keyBlocked = session?.type === ClientType.PUBLISHER && blocklist.hasKey(session.publicKey);
+    if (!keyBlocked && !blocklist.hasAddress(stream.clientIP)) continue;
+    debug(() => `${getClientLogPrefix(stream.client)} [BLOCKLIST] Disconnecting (${keyBlocked ? 'public key' : 'address'} is in the blocklist)`);
+    if (stream.client) stream.client.will = null;
+    failureRecorded.add(stream);
+    blocklisted.add(stream);
+    stream.closeReason ||= 'blocklist';
+    stream.closeDelayMs = 0;
+    stream.destroy();
+    counters.blocked++;
+    closed++;
+  }
+  if (closed > 0) console.log(`[BLOCKLIST] Disconnected ${closed} client${closed === 1 ? '' : 's'}`);
+}
+
+blocklist.start(disconnectBlocked);
+
 // Housekeeping and a status line once a minute
 const loopDelay = monitorEventLoopDelay({ resolution: 20 });
 loopDelay.enable();
@@ -914,7 +962,7 @@ const maintenance = setInterval(() => {
     `[STATS] publishers=${publishers} subscribers=${subscribers} sockets=${wsServer.clients.size}`
     + ` in=${perSecond(counters.received)}/s (${perSecond(counters.receivedBytes / KB)}KB/s) out=${perSecond(counters.delivered)}/s`
     + ` denied=${counters.denied} logins=${counters.logins} failedLogins=${counters.failedLogins} slowClients=${counters.slowClients}`
-    + ` addressLimited=${counters.addressLimited} newKeysRefused=${counters.newKeysRefused} clockAhead=${counters.clockAhead}`
+    + ` addressLimited=${counters.addressLimited} newKeysRefused=${counters.newKeysRefused} clockAhead=${counters.clockAhead} blocked=${counters.blocked}`
     + ` tracked=${abuseDetector.trackedClients} retained=${store.retainedCount}`
     + ` cpu=${((cpu.user + cpu.system) / 10000 / seconds).toFixed(1)}% rss=${mb(memory.rss)} heap=${mb(memory.heapUsed)} buffers=${mb(memory.arrayBuffers)}`
     + ` maxPause=${Math.round(loopDelay.max / 1e6)}ms`
@@ -930,6 +978,7 @@ function shutdown(): void {
   shuttingDown = true;
   console.log('\n[SHUTDOWN] Closing MQTT broker...');
   clearInterval(maintenance);
+  blocklist.stop();
   httpServer.close();
   abuseDetector.shutdown();
   for (const stream of streams) {
