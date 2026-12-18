@@ -14,6 +14,17 @@ export interface AuthTokenPayload {
   [claim: string]: unknown;
 }
 
+export interface AuthTokenOptions {
+  /**
+   * Refuse a token whose iat is more than this many seconds ahead of our clock.
+   * 0 or unset allows any iat, so devices whose clock runs ahead can log in.
+   * (A device whose clock is behind is unaffected: its iat is in the past.)
+   */
+  maxIatAheadSeconds?: number;
+  /** The current time in seconds, for tests */
+  now?: number;
+}
+
 export type AuthTokenResult =
   | { payload: AuthTokenPayload; error?: undefined }
   | { payload?: undefined; error: string };
@@ -29,7 +40,7 @@ function decodeJson(part: string): any {
  * Uses Node's built-in Ed25519, which is many times faster than starting a
  * WebAssembly module per login. That matters when every client reconnects at once.
  */
-export function verifyAuthToken(token: string, expectedPublicKey: string): AuthTokenResult {
+export function verifyAuthToken(token: string, expectedPublicKey: string, options: AuthTokenOptions = {}): AuthTokenResult {
   const parts = token.split('.');
   if (parts.length !== 3) {
     return { error: 'malformed token' };
@@ -55,7 +66,7 @@ export function verifyAuthToken(token: string, expectedPublicKey: string): AuthT
     return { error: 'token is for another public key' };
   }
 
-  const now = Math.floor(Date.now() / 1000);
+  const now = options.now ?? Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== 'number') {
     return { error: 'token has no expiry (exp)' };
   }
@@ -64,6 +75,10 @@ export function verifyAuthToken(token: string, expectedPublicKey: string): AuthT
   }
   if (payload.exp - payload.iat > MAX_TOKEN_LIFETIME_SECONDS) {
     return { error: 'token lifetime is more than 7 days' };
+  }
+  // The lifetime is measured from iat, so an iat ahead of our clock moves the expiry with it
+  if (options.maxIatAheadSeconds && payload.iat - now > options.maxIatAheadSeconds) {
+    return { error: `token issued in the future (iat ${payload.iat - now}s ahead of the broker's clock)` };
   }
 
   if (!/^[0-9a-f]{128}$/i.test(signatureHex)) {

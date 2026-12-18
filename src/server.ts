@@ -56,6 +56,8 @@ const addressLimits = loadAddressLimitsConfig();
 const WS_PORT = mqttConfig.wsPort;
 const HOST = mqttConfig.host;
 const EXPECTED_AUDIENCE = mqttConfig.expectedAudience;
+// Tokens issued further ahead than this are counted as from a device whose clock runs ahead
+const CLOCK_AHEAD_SECONDS = 300;
 
 // Helper function to validate IATA airport codes
 const knownLocations = new Map<string, boolean>();
@@ -192,6 +194,7 @@ const counters = {
   received: 0, receivedBytes: 0, denied: 0, delivered: 0, logins: 0, failedLogins: 0, slowClients: 0,
   addressLimited: 0, // Messages refused because the sender's address went over its limit
   newKeysRefused: 0, // Logins refused because the address used too many new public keys this hour
+  clockAhead: 0,     // Accepted logins whose token iat was over CLOCK_AHEAD_SECONDS ahead of ours
 };
 const streams = new Set<WebSocketStream>();
 
@@ -312,7 +315,7 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
     return reject(`Invalid username format: ${printable(usernameStr, 80)}`);
   }
 
-  const { payload, error } = verifyAuthToken(passwordStr, publicKey);
+  const { payload, error } = verifyAuthToken(passwordStr, publicKey, { maxIatAheadSeconds: mqttConfig.maxIatAheadSeconds });
   if (!payload) {
     recordFailedLogin(stream);
     return reject(`Login failed for ${publicKey.substring(0, 8)}: ${error}`);
@@ -348,6 +351,7 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
   stream.authenticated = true;
   stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
   counters.logins++;
+  if (payload.iat - Date.now() / 1000 > CLOCK_AHEAD_SECONDS) counters.clockAhead++;
   console.log(`${logPrefix} [AUTH] ✓ Publisher authenticated`);
 
   // Tracking of a new publisher starts with its first accepted message
@@ -910,7 +914,7 @@ const maintenance = setInterval(() => {
     `[STATS] publishers=${publishers} subscribers=${subscribers} sockets=${wsServer.clients.size}`
     + ` in=${perSecond(counters.received)}/s (${perSecond(counters.receivedBytes / KB)}KB/s) out=${perSecond(counters.delivered)}/s`
     + ` denied=${counters.denied} logins=${counters.logins} failedLogins=${counters.failedLogins} slowClients=${counters.slowClients}`
-    + ` addressLimited=${counters.addressLimited} newKeysRefused=${counters.newKeysRefused}`
+    + ` addressLimited=${counters.addressLimited} newKeysRefused=${counters.newKeysRefused} clockAhead=${counters.clockAhead}`
     + ` tracked=${abuseDetector.trackedClients} retained=${store.retainedCount}`
     + ` cpu=${((cpu.user + cpu.system) / 10000 / seconds).toFixed(1)}% rss=${mb(memory.rss)} heap=${mb(memory.heapUsed)} buffers=${mb(memory.arrayBuffers)}`
     + ` maxPause=${Math.round(loopDelay.max / 1e6)}ms`

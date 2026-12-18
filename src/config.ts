@@ -39,6 +39,8 @@ export function loadMqttConfig() {
     wsPort: parseInt(process.env.MQTT_WS_PORT!),
     host: process.env.MQTT_HOST!,
     expectedAudience: process.env.AUTH_EXPECTED_AUDIENCE!,
+    // Refuse tokens whose iat is more than this many seconds ahead of the broker's clock (0 = any)
+    maxIatAheadSeconds: optionalInteger('AUTH_MAX_IAT_AHEAD_SECONDS', 0),
   };
 }
 
