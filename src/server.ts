@@ -9,6 +9,7 @@ import { WebSocketServer } from 'ws';
 import { loadMqttConfig, loadAbuseConfig, loadSubscriberConfig, loadAddressLimitsConfig } from './config.js';
 import { AbuseDetector } from './abuse-detector.js';
 import { Blocklist } from './blocklist.js';
+import { BlocklistHits, tokenClaims } from './blocklist-hits.js';
 import type { ClientTrustState } from './abuse-detector.js';
 import { verifyAuthToken } from './auth-token.js';
 import type { AuthTokenPayload } from './auth-token.js';
@@ -215,6 +216,8 @@ const rateLimiter = new RateLimiter(60000, 10, 300000);
 
 // Public keys and client addresses listed in BLOCKLIST_PATH, read again when the file changes
 const blocklist = new Blocklist(process.env.BLOCKLIST_PATH?.trim() || '/data/blocklist.txt');
+// Every refusal by the blocklist, with the address it came from (BLOCKLIST_HITS_PATH)
+const blocklistHits = new BlocklistHits(process.env.BLOCKLIST_HITS_PATH?.trim() || '/data/blocklist-hits.jsonl');
 
 // The one /internal topic that is retained for each publisher
 const internalTopics = new Map<string, string>();
@@ -329,6 +332,7 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
     blocklisted.add(stream);
     stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
     debug(() => `${getClientLogPrefix(client)} [AUTH] ✗ Public key ${publicKey.substring(0, 8)} is in the blocklist`);
+    blocklistHits.record({ kind: 'login', key: publicKey, ip: stream.clientIP, claims: tokenClaims(passwordStr), country: stream.country, userAgent: stream.userAgent });
     return false;
   }
 
@@ -837,6 +841,7 @@ wsServer.on('connection', (ws, req) => {
   if (blocklist.hasAddress(clientIP)) {
     counters.blocked++;
     debug(() => `[BLOCKLIST] Rejecting connection from ${printable(clientIP, 64)}`);
+    blocklistHits.record({ kind: 'connection', ip: clientIP, country: headerText(req.headers['cf-ipcountry']), userAgent: headerText(req.headers['user-agent']) });
     ws.terminate();
     return;
   }
@@ -859,6 +864,8 @@ wsServer.on('connection', (ws, req) => {
 
   const connectedAt = Date.now();
   const stream = new WebSocketStream(ws, clientIP);
+  stream.country = headerText(req.headers['cf-ipcountry']);
+  stream.userAgent = headerText(req.headers['user-agent']);
   streams.add(stream);
 
   ws.on('close', (code, reason) => {
@@ -910,6 +917,12 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log('Ready to accept connections...');
 });
 
+/** A request header as one bounded string */
+function headerText(value: string | string[] | undefined): string | undefined {
+  const text = Array.isArray(value) ? value[0] : value;
+  return text ? text.slice(0, 200) : undefined;
+}
+
 /** Close the connections of clients the blocklist now covers */
 function disconnectBlocked(): void {
   let closed = 0;
@@ -918,6 +931,7 @@ function disconnectBlocked(): void {
     const keyBlocked = session?.type === ClientType.PUBLISHER && blocklist.hasKey(session.publicKey);
     if (!keyBlocked && !blocklist.hasAddress(stream.clientIP)) continue;
     debug(() => `${getClientLogPrefix(stream.client)} [BLOCKLIST] Disconnecting (${keyBlocked ? 'public key' : 'address'} is in the blocklist)`);
+    blocklistHits.record({ kind: 'disconnected', key: session?.type === ClientType.PUBLISHER ? session.publicKey : undefined, ip: stream.clientIP, country: stream.country, userAgent: stream.userAgent });
     if (stream.client) stream.client.will = null;
     failureRecorded.add(stream);
     blocklisted.add(stream);

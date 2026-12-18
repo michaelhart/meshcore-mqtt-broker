@@ -29,6 +29,9 @@ export class WebSocketStream extends Duplex {
   /** Keep the socket open this long after the MQTT session ends */
   closeDelayMs = 0;
   closeReason = '';
+  /** What the client's connection said about it (Cloudflare country, User-Agent), for the blocklist record */
+  country?: string;
+  userAgent?: string;
 
   private pending: Buffer[] = [];
   private pendingBytes = 0;
