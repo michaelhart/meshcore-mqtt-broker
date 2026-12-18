@@ -115,6 +115,7 @@ export class NewKeyLimiter {
 /** Concurrent connections open per key (e.g., per public key) */
 export class KeyConnections<T extends { client?: { id?: string } }> {
   private active = new Map<string, Set<T>>();
+  private lastEvictionLog = new Map<string, number>();
 
   constructor(readonly maxPerKey: number) {}
 
@@ -135,6 +136,25 @@ export class KeyConnections<T extends { client?: { id?: string } }> {
     return this.count(key, clientId) < max;
   }
 
+  /**
+   * Remove and return the oldest connection(s) for this key so adding a connection with
+   * clientId stays within max. Connections with the same clientId are not counted or evicted.
+   */
+  evictExcess(key: string, clientId: string, max = this.maxPerKey): T[] {
+    const conns = this.active.get(key);
+    if (!conns) return [];
+    const others: T[] = [];
+    for (const conn of conns) {
+      if (conn.client?.id !== clientId) others.push(conn);
+    }
+    const excess = others.length - (max - 1);
+    if (excess <= 0) return [];
+    const evicted = others.slice(0, excess);
+    for (const conn of evicted) conns.delete(conn);
+    if (conns.size === 0) this.active.delete(key);
+    return evicted;
+  }
+
   add(key: string, conn: T): void {
     let conns = this.active.get(key);
     if (!conns) {
@@ -149,6 +169,21 @@ export class KeyConnections<T extends { client?: { id?: string } }> {
     if (!conns) return;
     conns.delete(conn);
     if (conns.size === 0) this.active.delete(key);
+  }
+
+  /** Returns true at most once per key per intervalMs (default 10 minutes) */
+  shouldLogEviction(key: string, now = Date.now(), intervalMs = 10 * 60_000): boolean {
+    const last = this.lastEvictionLog.get(key);
+    if (last !== undefined && now - last < intervalMs) return false;
+    this.lastEvictionLog.set(key, now);
+    return true;
+  }
+
+  /** Forget eviction log timestamps older than intervalMs */
+  pruneEvictionLogs(now = Date.now(), intervalMs = 10 * 60_000): void {
+    for (const [key, at] of this.lastEvictionLog) {
+      if (now - at >= intervalMs) this.lastEvictionLog.delete(key);
+    }
   }
 
   get keyCount(): number {

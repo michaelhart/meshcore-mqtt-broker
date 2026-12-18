@@ -167,31 +167,51 @@ describe('NewKeyLimiter (new public keys per address per hour)', () => {
 });
 
 describe('KeyConnections (concurrent connections per public key)', () => {
-  it('caps concurrent connections per key and allows same-clientId replacement', () => {
+  it('evicts the oldest connection(s) when over the limit, allows same-clientId replacement, and rate-limits eviction logs', () => {
     const conns = new KeyConnections<{ client: { id: string } }>(3);
     const k = key(1);
     const c1 = { client: { id: `${k}/a` } };
     const c2 = { client: { id: `${k}/b` } };
     const c3 = { client: { id: `${k}/c` } };
+    const c4 = { client: { id: `${k}/d` } };
+    const c5 = { client: { id: `${k}/e` } };
 
     assert.equal(conns.canAdd(k, `${k}/a`), true);
     conns.add(k, c1);
     conns.add(k, c2);
     conns.add(k, c3);
 
-    // 4th distinct clientId is over the limit
-    assert.equal(conns.canAdd(k, `${k}/d`), false);
-    assert.equal(conns.count(k, `${k}/d`), 3);
-    // Reconnecting with an existing clientId replaces it and stays under the limit
-    assert.equal(conns.canAdd(k, `${k}/a`), true);
-    assert.equal(conns.count(k, `${k}/a`), 2);
-    // Another key is unaffected
-    assert.equal(conns.canAdd(key(2), `${key(2)}/a`), true);
+    // Reconnecting with an existing clientId replaces it directly without evicting others
+    assert.deepEqual(conns.evictExcess(k, `${k}/a`), []);
+    assert.equal(conns.count(k), 3);
 
-    conns.delete(k, c1);
-    assert.equal(conns.canAdd(k, `${k}/d`), true);
-    conns.delete(k, c2);
+    // 4th distinct clientId evicts the oldest connection (c1)
+    assert.deepEqual(conns.evictExcess(k, `${k}/d`), [c1]);
+    conns.add(k, c4);
+    assert.equal(conns.count(k), 3);
+
+    // 5th distinct clientId evicts the next oldest (c2)
+    assert.deepEqual(conns.evictExcess(k, `${k}/e`), [c2]);
+    conns.add(k, c5);
+    assert.equal(conns.count(k), 3);
+
+    // Another key is unaffected
+    assert.deepEqual(conns.evictExcess(key(2), `${key(2)}/a`), []);
+
+    // Eviction logging is rate-limited to once per key per 10 minutes
+    const t0 = 1_000_000;
+    const TEN_MIN = 10 * 60_000;
+    assert.equal(conns.shouldLogEviction(k, t0), true);
+    assert.equal(conns.shouldLogEviction(k, t0 + 1000), false);
+    assert.equal(conns.shouldLogEviction(k, t0 + TEN_MIN - 1), false);
+    assert.equal(conns.shouldLogEviction(key(2), t0 + 1000), true);
+    assert.equal(conns.shouldLogEviction(k, t0 + TEN_MIN), true);
+    conns.pruneEvictionLogs(t0 + 2 * TEN_MIN);
+    assert.equal(conns.shouldLogEviction(k, t0 + 2 * TEN_MIN), true);
+
     conns.delete(k, c3);
+    conns.delete(k, c4);
+    conns.delete(k, c5);
     assert.equal(conns.keyCount, 0);
   });
 });

@@ -12,7 +12,7 @@ const KEY = '7E7662676F7F0850A8A355BAAFBFC1EB7B4174C340442D7D7161C9474A2C9400';
 const OTHER_KEY = 'AB'.repeat(32);
 
 describe('checkPublishTopic', () => {
-  it('accepts packets, status, and serial/responses with valid IATA or test', () => {
+  it('accepts packets, status, raw, and serial/responses with valid IATA or test', () => {
     assert.deepEqual(
       checkPublishTopic(`meshcore/SEA/${KEY}/packets`, KEY),
       { topic: `meshcore/SEA/${KEY}/packets`, location: 'SEA', subtopic: 'packets' },
@@ -22,12 +22,16 @@ describe('checkPublishTopic', () => {
       { topic: `meshcore/PDX/${KEY}/status`, location: 'PDX', subtopic: 'status' },
     );
     assert.deepEqual(
+      checkPublishTopic(`meshcore/SEA/${KEY}/raw`, KEY),
+      { topic: `meshcore/SEA/${KEY}/raw`, location: 'SEA', subtopic: 'raw' },
+    );
+    assert.deepEqual(
       checkPublishTopic(`meshcore/TEST/${KEY}/serial/responses`, KEY),
       { topic: `meshcore/test/${KEY}/serial/responses`, location: 'test', subtopic: 'serial/responses' },
     );
   });
 
-  it('rejects any subtopic outside packets, status, and serial/responses', () => {
+  it('rejects any subtopic outside packets, status, raw, and serial/responses', () => {
     for (const subtopic of [
       'internal',
       'x/internal',
@@ -37,6 +41,7 @@ describe('checkPublishTopic', () => {
       'serial',
       'packets/extra',
       'status/extra',
+      'raw/extra',
       'other',
       '',
     ]) {
@@ -89,17 +94,24 @@ describe('checkSubscribeTopic', () => {
     }
   });
 
-  it('validates publisher IATA segment and rejects non-serial/commands topics', () => {
+  it('validates publisher IATA segment, allows + only in location segment, and rejects non-serial/commands topics', () => {
     assert.equal(checkSubscribeTopic(`meshcore/SEA/${KEY}/serial/commands`, true, KEY), undefined);
     assert.equal(checkSubscribeTopic(`meshcore/test/${KEY}/serial/commands`, true, KEY), undefined);
     assert.equal(checkSubscribeTopic(`meshcore/PDX/${KEY.toLowerCase()}/serial/commands`, true, KEY), undefined);
+    // '+' is allowed only in segment 1 (location) for the publisher's own serial/commands topic
+    assert.equal(checkSubscribeTopic(`meshcore/+/${KEY}/serial/commands`, true, KEY), undefined);
 
-    // Invalid IATA / placeholder / lowercase / oversized segment
+    // Invalid IATA / placeholder / lowercase / oversized segment / disallowed wildcards
     assert.equal(typeof checkSubscribeTopic(`meshcore/XXX/${KEY}/serial/commands`, true, KEY), 'string');
     assert.equal(typeof checkSubscribeTopic(`meshcore/QQQ/${KEY}/serial/commands`, true, KEY), 'string');
     assert.equal(typeof checkSubscribeTopic(`meshcore/sea/${KEY}/serial/commands`, true, KEY), 'string');
     assert.equal(typeof checkSubscribeTopic(`meshcore/${'X'.repeat(65000)}/${KEY}/serial/commands`, true, KEY), 'string');
-    assert.equal(typeof checkSubscribeTopic(`meshcore/+/${KEY}/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/#/${KEY}/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/++/${KEY}/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/SEA/+/serial/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/SEA/${KEY}/+/commands`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/SEA/${KEY}/serial/+`, true, KEY), 'string');
+    assert.equal(typeof checkSubscribeTopic(`meshcore/+/${OTHER_KEY}/serial/commands`, true, KEY), 'string');
 
     // Wrong key or wrong topic
     assert.equal(typeof checkSubscribeTopic(`meshcore/SEA/${OTHER_KEY}/serial/commands`, true, KEY), 'string');

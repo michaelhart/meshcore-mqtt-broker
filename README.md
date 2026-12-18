@@ -81,7 +81,7 @@ SUBSCRIBER_3=monitor:yet-another-password:3
 
 **Client addresses**: Limits count connections by client address. A connection may name another client address (`CF-Connecting-IP`) only if it comes from an address in `TRUSTED_PROXIES` (default: this machine and Docker's bridge networks, `127.0.0.0/8,::1/128,172.16.0.0/12`). Set it to the address your proxy or Cloudflare Tunnel connects from. Anything else is counted by its own address, private networks included. When `TRUST_X_FORWARDED_FOR=true`, the broker reads the rightmost `X-Forwarded-For` entry that is not a trusted proxy instead of `CF-Connecting-IP`.
 
-**Publish limits**: Each public key may have at most `MAX_CONNECTIONS_PER_KEY` (default 3) concurrent connections, publish payloads up to `PUBLISH_MAX_BYTES` (default 16384) bytes at QoS 0 or 1, and send 50 messages/s (burst 1000). In addition, every publisher behind one client address (IPv6: per /64) also shares `PUBLISH_RATE_PER_IP` (default 50/s, burst `PUBLISH_BURST_PER_IP` 5000), and one address may log in with at most `NEW_KEYS_PER_IP_PER_HOUR` (default 20) public keys the broker has not seen before. One address may have `MAX_CONNECTIONS_PER_IP` (default 100) connections open. See `.env.example`.
+**Publish limits**: Each public key may have at most `MAX_CONNECTIONS_PER_KEY` (default 3; opening another closes the oldest connection for that key) concurrent connections, publish payloads up to `PUBLISH_MAX_BYTES` (default 16384) bytes at QoS 0 or 1, and send 50 messages/s (burst 1000). In addition, every publisher behind one client address (IPv6: per /64) also shares `PUBLISH_RATE_PER_IP` (default 50/s, burst `PUBLISH_BURST_PER_IP` 5000), and one address may log in with at most `NEW_KEYS_PER_IP_PER_HOUR` (default 20) public keys the broker has not seen before. One address may have `MAX_CONNECTIONS_PER_IP` (default 100) connections open. Set `DISCONNECT_EXPIRED_SESSIONS=true` to disconnect publisher sessions whose login token `exp` has passed during the minute maintenance loop (default `false`). See `.env.example`.
 
 **Blocklist**: Public keys and client addresses listed in `BLOCKLIST_PATH` (default `/data/blocklist.txt`, one key, address or CIDR range per line, `#` for comments) are refused, and connected clients the list covers are disconnected. The file is checked for changes every minute, and a missing file blocks nothing. Refusals are counted as `blocked=` in the `[STATS]` line and recorded in `BLOCKLIST_HITS_PATH` (default `/data/blocklist-hits.jsonl`, one JSON object per line: time, kind, address, public key, the claims of the token sent, Cloudflare country and User-Agent; the same key and address at most once per 10 minutes, with a count of the repeats in between). The first time a key is seen from an address is also logged.
 
@@ -163,7 +163,7 @@ Examples:
 Where:
 - `{IATA_CODE}` must be a valid 3-letter IATA airport code (e.g., SEA, PDX, BOS) or `test` for testing
 - `{PUBLIC_KEY}` must be the full 64-character hex public key (matching your authenticated public key)
-- `{subtopic}` must be `packets`, `status`, or `serial/responses`
+- `{subtopic}` must be `packets`, `status`, `raw`, or `serial/responses`
 
 **Important**: The broker itself publishes `meshcore/{IATA_CODE}/{PUBLIC_KEY}/internal`, when a publisher starts sending and then at most once a minute. It is ADMIN-only and contains PII (Personally Identifiable Information) from JWT payloads. Only subscribers with role 1 (admin) can access these topics.
 

@@ -301,10 +301,11 @@ describe('Broker end-to-end limits and authorization', () => {
       const granted = await admin.subscribe([
         'meshcore/+/+/packets',
         'meshcore/+/+/status',
+        'meshcore/+/+/raw',
         'meshcore/+/+/internal',
         'meshcore/+/+/serial/responses',
       ]);
-      assert.deepEqual(granted, [0, 0, 0, 0]);
+      assert.deepEqual(granted, [0, 0, 0, 0, 0]);
 
       // Publisher with valid JWT + extra claims + long client string -> allowed; /internal has allowlisted bounded claims only
       const k1 = makeKeypair();
@@ -335,13 +336,18 @@ describe('Broker end-to-end limits and authorization', () => {
       assert.equal(internalBody.jwt_payload.client.length, 200);
       assert.equal(internalBody.jwt_payload.extraClaim, undefined);
 
-      // Publisher serial/responses allowed
+      // Publisher raw and serial/responses allowed
+      const rawPayload = JSON.stringify({ origin_id: k1.pubHex, raw: 'aabbcc' });
+      pub1.send(mqttPublish(`meshcore/SEA/${k1.pubHex}/raw`, rawPayload, 0));
+      const deliveredRaw = await admin.nextPublish(m => m.topic === `meshcore/SEA/${k1.pubHex}/raw`);
+      assert.equal(deliveredRaw.payload, rawPayload);
+
       pub1.send(mqttPublish(`meshcore/SEA/${k1.pubHex}/serial/responses`, 'aaa.bbb.ccc', 0));
       const serialResp = await admin.nextPublish(m => m.topic === `meshcore/SEA/${k1.pubHex}/serial/responses`);
       assert.equal(serialResp.payload, 'aaa.bbb.ccc');
 
-      // Publisher subscribe: up to 4 valid serial/commands filters allowed, 5th closes session
-      assert.deepEqual(await pub1.subscribe([`meshcore/SEA/${k1.pubHex}/serial/commands`], 10), [0]);
+      // Publisher subscribe: '+' allowed in segment 1, up to 4 valid serial/commands filters allowed, 5th closes session
+      assert.deepEqual(await pub1.subscribe([`meshcore/+/${k1.pubHex}/serial/commands`], 10), [0]);
       assert.deepEqual(await pub1.subscribe([`meshcore/PDX/${k1.pubHex}/serial/commands`], 11), [0]);
       assert.deepEqual(await pub1.subscribe([`meshcore/BOS/${k1.pubHex}/serial/commands`], 12), [0]);
       assert.deepEqual(await pub1.subscribe([`meshcore/test/${k1.pubHex}/serial/commands`], 13), [0]);
@@ -350,7 +356,8 @@ describe('Broker end-to-end limits and authorization', () => {
       await new Promise(resolve => setTimeout(resolve, 150));
       assert.ok(broker.logs.join('').includes('Publisher subscription limit exceeded'));
 
-      // Concurrent connections per key: 3 distinct clientIds allowed, 4th refused, same clientId replaces
+      // Concurrent connections per key: 4th distinct clientId is accepted and evicts the oldest (c1),
+      // and eviction logging is throttled to once per key per 10 minutes
       const k2 = makeKeypair();
       const token2 = k2.makeToken();
       const p2a = await TestMqttClient.connect(broker.port, 'c1', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
@@ -361,20 +368,28 @@ describe('Broker end-to-end limits and authorization', () => {
       assert.equal(p2b.connack, 0);
       assert.equal(p2c.connack, 0);
 
-      // 4th distinct clientId refused
+      // 4th distinct clientId succeeds and closes oldest (p2a)
       const p2d = await TestMqttClient.connect(broker.port, 'c4', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
       openClients.push(p2d.client);
-      assert.equal(p2d.connack, 5);
+      assert.equal(p2d.connack, 0);
+      await p2a.client.onClose;
+      assert.equal(p2a.client.closed, true);
+      assert.equal(p2b.client.closed, false);
+      assert.equal(p2c.client.closed, false);
 
-      // Reconnecting with existing clientId 'c1' succeeds
-      const p2aRetry = await TestMqttClient.connect(broker.port, 'c1', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
-      openClients.push(p2aRetry.client);
-      assert.equal(p2aRetry.connack, 0);
+      // 5th distinct clientId succeeds and closes next oldest (p2b); eviction logged only once in 10 min
+      const p2e = await TestMqttClient.connect(broker.port, 'c5', `v1_${k2.pubHex}`, token2, { 'cf-connecting-ip': '203.0.113.20' });
+      openClients.push(p2e.client);
+      assert.equal(p2e.connack, 0);
+      await p2b.client.onClose;
+      assert.equal(p2b.client.closed, true);
+      const evictionLogs = broker.logs.join('').split('\n').filter(l => l.includes('Closed 1 oldest connection'));
+      assert.equal(evictionLogs.length, 1);
 
       // Oversized payload (>512 bytes), QoS 2, and disallowed subtopic (/x/internal) are refused
-      p2b.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/packets`, JSON.stringify({ origin_id: k2.pubHex, pad: 'x'.repeat(600) }), 0));
-      p2c.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/packets`, JSON.stringify({ origin_id: k2.pubHex }), 2, 77));
-      p2aRetry.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/x/internal`, JSON.stringify({ origin_id: k2.pubHex }), 0));
+      p2c.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/packets`, JSON.stringify({ origin_id: k2.pubHex, pad: 'x'.repeat(600) }), 0));
+      p2d.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/packets`, JSON.stringify({ origin_id: k2.pubHex }), 2, 77));
+      p2e.client.send(mqttPublish(`meshcore/SEA/${k2.pubHex}/x/internal`, JSON.stringify({ origin_id: k2.pubHex }), 0));
       await new Promise(resolve => setTimeout(resolve, 150));
       const allLogs = broker.logs.join('');
       assert.ok(allLogs.includes('Payload too large'));

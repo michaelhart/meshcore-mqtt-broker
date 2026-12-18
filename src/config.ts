@@ -41,6 +41,8 @@ export function loadMqttConfig() {
     expectedAudience: process.env.AUTH_EXPECTED_AUDIENCE!,
     // Refuse tokens whose iat is more than this many seconds ahead of the broker's clock (0 = any)
     maxIatAheadSeconds: optionalInteger('AUTH_MAX_IAT_AHEAD_SECONDS', 0),
+    // Disconnect connected publisher sessions once their login token exp has passed (default: false)
+    disconnectExpiredSessions: process.env.DISCONNECT_EXPIRED_SESSIONS === 'true',
   };
 }
 

@@ -345,14 +345,6 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
     return reject(`Invalid audience for ${publicKey.substring(0, 8)}: ${printable(payload.aud, 80)} (expected: ${EXPECTED_AUDIENCE})`);
   }
 
-  const clientId = `${publicKey}/${client.id}`;
-  const others = publisherActiveConnections.count(publicKey, clientId);
-  if (others >= publisherLimits.maxConnectionsPerKey) {
-    failureRecorded.add(stream);
-    stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
-    return reject(`Publisher connection limit exceeded (${publicKey.substring(0, 8)}, ${others}/${publisherLimits.maxConnectionsPerKey})`);
-  }
-
   // One address may log in with only so many keys the broker has not seen before. Keys it
   // already tracks (any that published within ABUSE_STATE_RETENTION_MS) always pass.
   // Not a failed login: that would block the address, and other observers behind it.
@@ -363,10 +355,26 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
     return reject(`New public key ${publicKey.substring(0, 8)} refused: ${printable(address, 64)} already logged in with ${newKeyLimiter.maxPerWindow} new keys this hour (NEW_KEYS_PER_IP_PER_HOUR)`);
   }
 
+  const logPrefix = `[O:${publicKey.substring(0, 8)}]`;
+  const clientId = `${publicKey}/${client.id}`;
+  // If this key is already at MAX_CONNECTIONS_PER_KEY, close its oldest connection(s)
+  // and accept the new one (e.g. a reconnect after a half-open socket drop).
+  const evicted = publisherActiveConnections.evictExcess(publicKey, clientId);
+  if (evicted.length > 0) {
+    for (const old of evicted) {
+      if (old.client) old.client.will = null;
+      old.closeReason ||= 'replaced by newer connection';
+      old.closeDelayMs = 0;
+      old.destroy();
+    }
+    if (publisherActiveConnections.shouldLogEviction(publicKey)) {
+      console.log(`${logPrefix} [AUTH] Closed ${evicted.length} oldest connection${evicted.length === 1 ? '' : 's'} (MAX_CONNECTIONS_PER_KEY=${publisherLimits.maxConnectionsPerKey})`);
+    }
+  }
+
   publisherActiveConnections.add(publicKey, stream);
   stream.once('close', () => publisherActiveConnections.delete(publicKey, stream));
 
-  const logPrefix = `[O:${publicKey.substring(0, 8)}]`;
   client.id = clientId;
   client.session = {
     type: ClientType.PUBLISHER,
@@ -962,12 +970,13 @@ const maintenance = setInterval(() => {
   publishAllowances.prune();
   addressAllowances.prune();
   newKeyLimiter.prune();
+  publisherActiveConnections.pruneEvictionLogs();
   for (const [publicKey, { receivedAt }] of lastStatuses) {
     if (Date.now() - receivedAt > STATUS_MEMORY_MS) lastStatuses.delete(publicKey);
   }
 
-  // Disconnect publisher sessions whose login token has expired so they reconnect with a fresh one
-  disconnectExpiredPublishers(streams);
+  // Optionally disconnect publisher sessions whose login token has expired (DISCONNECT_EXPIRED_SESSIONS=true)
+  disconnectExpiredPublishers(streams, Math.floor(Date.now() / 1000), mqttConfig.disconnectExpiredSessions);
 
   const seconds = (Date.now() - lastMaintenance) / 1000;
   lastMaintenance = Date.now();

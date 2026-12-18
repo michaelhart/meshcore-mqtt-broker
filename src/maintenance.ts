@@ -13,12 +13,14 @@ export interface ManagedStream {
 
 /**
  * Disconnect publisher sessions whose login token expiry (exp, Unix seconds) has passed.
- * Returns how many sessions were closed.
+ * Disabled unless enabled is true. Returns how many sessions were closed.
  */
 export function disconnectExpiredPublishers(
   streams: Iterable<ManagedStream>,
   nowSeconds = Math.floor(Date.now() / 1000),
+  enabled = true,
 ): number {
+  if (!enabled) return 0;
   let closed = 0;
   for (const stream of streams) {
     const session = stream.client?.session;

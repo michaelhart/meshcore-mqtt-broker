@@ -8,6 +8,7 @@ export const MAX_PUBLISHER_SUBSCRIPTIONS = 4;
 export const ALLOWED_PUBLISHER_SUBTOPICS = new Set([
   'packets',
   'status',
+  'raw',
   'serial/responses',
 ]);
 
@@ -58,7 +59,7 @@ export function validateLocation(raw: string): { location: string; error?: undef
 
 /** Check a publisher's publish topic. Returns the normalized topic, or why it is refused. */
 export function checkPublishTopic(topic: string, publicKey: string): PublishTopic | string {
-  // Required format: meshcore/{IATA}/{PUBLIC_KEY}/{packets|status|serial/responses}
+  // Required format: meshcore/{IATA}/{PUBLIC_KEY}/{packets|status|raw|serial/responses}
   if (!topic.startsWith('meshcore/')) {
     return 'Publishers can only publish to meshcore/* topics';
   }
@@ -127,9 +128,12 @@ export function checkSubscribeTopic(
     return 'Publisher clients are publish-only';
   }
 
-  const loc = validateLocation(parts[1]);
-  if (loc.error) {
-    return loc.error;
+  // Allow '+' only in segment 1 (location) so an observer can receive serial commands across regions
+  if (parts[1] !== '+') {
+    const loc = validateLocation(parts[1]);
+    if (loc.location === undefined) {
+      return loc.error;
+    }
   }
 
   if (existingSubscriptions && !existingSubscriptions.has(topic) && existingSubscriptions.size >= MAX_PUBLISHER_SUBSCRIPTIONS) {
