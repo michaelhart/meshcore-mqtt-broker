@@ -86,6 +86,13 @@ function mqttSubscribe(packetId: number, topics: string[]): Buffer {
   return buildPacket(0x82, Buffer.concat([idBuf, ...items]));
 }
 
+function mqttUnsubscribe(packetId: number, topics: string[]): Buffer {
+  const idBuf = Buffer.alloc(2);
+  idBuf.writeUInt16BE(packetId);
+  const items = topics.map(t => mqttStr(t));
+  return buildPacket(0xa2, Buffer.concat([idBuf, ...items]));
+}
+
 function mqttPublish(topic: string, payload: Buffer | string, qos: 0 | 1 | 2 = 0, packetId = 1): Buffer {
   const payloadBuf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
   const headerByte = 0x30 | (qos << 1);
@@ -211,6 +218,11 @@ class TestMqttClient {
     this.send(mqttSubscribe(packetId, topics));
     const suback = await this.nextPacket(p => p.type === 9, 2000);
     return [...suback.body.subarray(2)];
+  }
+
+  async unsubscribe(topics: string[], packetId = 1): Promise<void> {
+    this.send(mqttUnsubscribe(packetId, topics));
+    await this.nextPacket(p => p.type === 11, 2000);
   }
 
   async nextPublish(predicate: (msg: { topic: string; payload: string }) => boolean, timeoutMs = 2000) {
@@ -461,6 +473,83 @@ describe('Broker end-to-end limits and authorization', () => {
         for (const c of openClients) c.close();
         await broker.stop();
       }
+    }
+  });
+
+  it('publishes connected subscriber stats on $SYS/broker/subscribers to admin subscribers only', async () => {
+    const broker = await startBroker({
+      SUBSCRIBER_1: 'admin:secret:1:5',
+      SUBSCRIBER_2: 'fulluser:fullpass:2:5',
+      SUBSCRIBER_3: 'limiteduser:limpass:3:5',
+    });
+    const openClients: TestMqttClient[] = [];
+    try {
+      const { client: admin, connack: adminAck } = await TestMqttClient.connect(broker.port, 'mon', 'admin', 'secret', { 'cf-connecting-ip': '198.51.100.1' });
+      const { client: fullUser, connack: fullAck } = await TestMqttClient.connect(broker.port, 'full-1', 'fulluser', 'fullpass', { 'cf-connecting-ip': '198.51.100.2' });
+      const { client: limitedUser, connack: limAck } = await TestMqttClient.connect(broker.port, 'lim-1', 'limiteduser', 'limpass', { 'cf-connecting-ip': '198.51.100.3' });
+      openClients.push(admin, fullUser, limitedUser);
+      assert.equal(adminAck, 0);
+      assert.equal(fullAck, 0);
+      assert.equal(limAck, 0);
+
+      assert.deepEqual(await admin.subscribe(['$SYS/broker/subscribers']), [0]);
+      assert.deepEqual(await fullUser.subscribe(['$SYS/broker/subscribers', '#']), [0, 0]);
+      assert.deepEqual(await limitedUser.subscribe(['$SYS/#', 'meshcore/SEA/+/packets']), [0, 0]);
+
+      const waitForSnapshot = async (predicate: (snap: { timestamp: number; connections: any[] }) => boolean) => {
+        const msg = await admin.nextPublish(m => {
+          if (m.topic !== '$SYS/broker/subscribers') return false;
+          return predicate(JSON.parse(m.payload));
+        }, 3000);
+        return JSON.parse(msg.payload) as { timestamp: number; connections: any[] };
+      };
+
+      const initial = await waitForSnapshot(s => s.connections.some(c => c.username === 'limiteduser' && c.subscriptions.includes('meshcore/SEA/+/packets')));
+      assert.equal(typeof initial.timestamp, 'number');
+      const limBefore = initial.connections.find(c => c.username === 'limiteduser');
+      assert.equal(limBefore.clientId, 'limiteduser/lim-1');
+      assert.equal(limBefore.role, 3);
+      assert.equal(typeof limBefore.connectedAt, 'number');
+      assert.ok(limBefore.bytesReceived > 0);
+      assert.equal(limBefore.messagesDelivered, 0);
+      assert.deepEqual(limBefore.subscriptions.sort(), ['$SYS/#', 'meshcore/SEA/+/packets']);
+
+      const k = makeKeypair();
+      const { client: pub, connack: pubAck } = await TestMqttClient.connect(broker.port, 'pub-1', `v1_${k.pubHex}`, k.makeToken(), { 'cf-connecting-ip': '203.0.113.50' });
+      openClients.push(pub);
+      assert.equal(pubAck, 0);
+
+      pub.send(mqttPublish(`meshcore/SEA/${k.pubHex}/packets`, JSON.stringify({ origin_id: k.pubHex, SNR: 9, raw: 'aabbcc' }), 0));
+      const delivered = await limitedUser.nextPublish(m => m.topic === `meshcore/SEA/${k.pubHex}/packets`);
+      assert.equal(JSON.parse(delivered.payload).SNR, undefined);
+
+      // Unsubscribing updates the subscription list and triggers a fresh snapshot
+      await limitedUser.unsubscribe(['$SYS/#'], 2);
+
+      const afterDelivery = await waitForSnapshot(s => {
+        const c = s.connections.find(entry => entry.username === 'limiteduser');
+        return Boolean(c && c.messagesDelivered >= 1 && !c.subscriptions.includes('$SYS/#'));
+      });
+      const limAfter = afterDelivery.connections.find(c => c.username === 'limiteduser');
+      assert.equal(limAfter.messagesDelivered, 1);
+      assert.ok(limAfter.bytesSent > limBefore.bytesSent);
+      assert.deepEqual(limAfter.subscriptions, ['meshcore/SEA/+/packets']);
+
+      // Disconnected subscriber disappears from the reported connections
+      limitedUser.close();
+      await limitedUser.onClose;
+      const afterClose = await waitForSnapshot(s => !s.connections.some(c => c.username === 'limiteduser'));
+      assert.ok(afterClose.connections.some(c => c.username === 'admin'));
+      assert.ok(afterClose.connections.some(c => c.username === 'fulluser'));
+
+      // Non-admin subscribers must never receive $SYS/broker/subscribers
+      await assert.rejects(
+        fullUser.nextPublish(m => m.topic.startsWith('$SYS/'), 300),
+        /Timed out/,
+      );
+    } finally {
+      for (const c of openClients) c.close();
+      await broker.stop();
     }
   });
 });

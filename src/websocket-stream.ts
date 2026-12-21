@@ -22,6 +22,9 @@ export class WebSocketStream extends Duplex {
   /** Set by Aedes */
   client: any;
   authenticated = false;
+  readonly connectedAt = Date.now();
+  bytesReceived = 0;
+  bytesSent = 0;
   /** Most unsent output to hold for this client before it is dropped */
   maxOutputBytes = 1 * MB;
   /** Join output from this many ms into one frame. 0 sends right away. */
@@ -55,6 +58,7 @@ export class WebSocketStream extends Duplex {
 
   private receive(data: Buffer): void {
     if (this.destroyed || this.readableEnded) return;
+    this.bytesReceived += data.length;
     this.push(data);
 
     const unhandled = this.readableLength + (this.client?._parser?._list?.length ?? 0);
@@ -91,6 +95,7 @@ export class WebSocketStream extends Duplex {
       this.pendingBytes += data.length;
       this.batchTimer ??= setTimeout(() => this.flush(), this.batchMs);
     } else {
+      this.bytesSent += data.length;
       this.ws.send(data, ignoreSendError);
     }
     callback();
@@ -104,6 +109,7 @@ export class WebSocketStream extends Duplex {
     this.pending = [];
     this.pendingBytes = 0;
     if (this.ws.readyState === WebSocket.OPEN) {
+      this.bytesSent += data.length;
       this.ws.send(data, ignoreSendError);
     }
   }

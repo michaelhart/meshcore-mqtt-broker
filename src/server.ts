@@ -47,6 +47,9 @@ const INTERNAL_MIN_INTERVAL_MS = 5000;
 const MAX_CACHED_TOPICS = 16;
 
 const MAINTENANCE_INTERVAL_MS = 60000;
+const SUBSCRIBER_STATS_TOPIC = '$SYS/broker/subscribers';
+const SUBSCRIBER_STATS_INTERVAL_MS = 10000;
+const SUBSCRIBER_STATS_DEBOUNCE_MS = 500;
 // How long after a publisher's last status an older one is still recognized
 const STATUS_MEMORY_MS = 24 * 60 * 60 * 1000;
 
@@ -91,6 +94,8 @@ interface SubscriberSession {
   logPrefix: string;
   username: string;
   role: SubscriberRole;
+  subscriptions: Set<string>;
+  messagesDelivered: number;
 }
 
 /** An Aedes client plus what we know about it once it has logged in */
@@ -289,16 +294,27 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
     }
 
     activeConns.add(stream);
-    stream.once('close', () => activeConns.delete(stream));
+    stream.once('close', () => {
+      activeConns.delete(stream);
+      scheduleSubscriberStats();
+    });
 
     const role = subscriberRoles.get(usernameStr) || SubscriberRole.LIMITED;
     client.id = clientId;
-    client.session = { type: ClientType.SUBSCRIBER, logPrefix: `[S:${usernameStr}]`, username: usernameStr, role };
+    client.session = {
+      type: ClientType.SUBSCRIBER,
+      logPrefix: `[S:${usernameStr}]`,
+      username: usernameStr,
+      role,
+      subscriptions: new Set(),
+      messagesDelivered: 0,
+    };
     stream.authenticated = true;
     stream.maxOutputBytes = MAX_SUBSCRIBER_BACKLOG_BYTES;
     stream.batchMs = SUBSCRIBER_BATCH_MS;
     stream.closeDelayMs = SESSION_CLOSE_DELAY_MS;
     counters.logins++;
+    scheduleSubscriberStats();
     console.log(`[S:${usernameStr}] [AUTH] ✓ Subscriber authenticated (role: ${role}, connections: ${others + 1}/${maxConn})`);
     return true;
   }
@@ -648,6 +664,8 @@ aedes.authorizeSubscribe = (aedesClient, subscription, callback) => {
   if (isPublisher) {
     session.subscriptions.add(subscription.topic);
   } else {
+    session.subscriptions.add(subscription.topic);
+    scheduleSubscriberStats();
     debug(() => `${session.logPrefix} [AUTHZ] ✓ Subscribe authorized -> ${printable(subscription.topic)}`);
   }
   callback(null, subscription);
@@ -770,12 +788,18 @@ function getPacketForSession(session: PublisherSession | SubscriberSession, pack
       );
       if (info.limitedPayload !== packet.payload) {
         counters.delivered++;
+        if (!info.topic.startsWith('$SYS/')) {
+          session.messagesDelivered++;
+        }
         return { ...packet, payload: info.limitedPayload } as AedesPublishPacket;
       }
     }
   }
 
   counters.delivered++;
+  if (session.type === ClientType.SUBSCRIBER && !info.topic.startsWith('$SYS/')) {
+    session.messagesDelivered++;
+  }
   return packet;
 }
 
@@ -806,9 +830,12 @@ aedes.on('subscribe', (subscriptions, aedesClient) => {
 
 aedes.on('unsubscribe', (unsubscriptions, aedesClient) => {
   const client = aedesClient as unknown as BrokerClient;
-  if (client?.session?.type === ClientType.PUBLISHER) {
+  if (client?.session) {
     for (const topic of unsubscriptions) {
       client.session.subscriptions.delete(topic);
+    }
+    if (client.session.type === ClientType.SUBSCRIBER) {
+      scheduleSubscriberStats();
     }
   }
 });
@@ -865,7 +892,6 @@ wsServer.on('connection', (ws, req) => {
     else connectionsByAddress.delete(addressKey);
   });
 
-  const connectedAt = Date.now();
   const stream = new WebSocketStream(ws, clientIP);
   stream.country = headerText(req.headers['cf-ipcountry']);
   stream.userAgent = headerText(req.headers['user-agent']);
@@ -882,7 +908,7 @@ wsServer.on('connection', (ws, req) => {
   stream.once('close', () => {
     streams.delete(stream);
     const client = stream.client as BrokerClient | undefined;
-    const seconds = Math.round((Date.now() - connectedAt) / 1000);
+    const seconds = Math.round((Date.now() - stream.connectedAt) / 1000);
     const reason = stream.closeReason || (client?._disconnected ? 'client disconnected' : 'session ended');
     const line = `${getClientLogPrefix(client)} [CLIENT] Disconnected after ${seconds}s (${reason})`;
     if (blocklisted.has(stream)) debug(() => line);
@@ -997,6 +1023,55 @@ const maintenance = setInterval(() => {
   for (const key of Object.keys(counters) as (keyof typeof counters)[]) counters[key] = 0;
 }, MAINTENANCE_INTERVAL_MS);
 
+let subscriberStatsTimer: NodeJS.Timeout | undefined;
+
+function publishSubscriberStats(): void {
+  clearTimeout(subscriberStatsTimer);
+  subscriberStatsTimer = undefined;
+  if (shuttingDown) return;
+
+  const now = Date.now();
+  const connections = [];
+  for (const activeConns of subscriberActiveConnections.values()) {
+    for (const stream of activeConns) {
+      const client = stream.client as BrokerClient | undefined;
+      const session = client?.session;
+      if (!client || session?.type !== ClientType.SUBSCRIBER) continue;
+      connections.push({
+        clientId: client.id,
+        username: session.username,
+        role: session.role,
+        connectedAt: stream.connectedAt,
+        bytesReceived: stream.bytesReceived,
+        bytesSent: stream.bytesSent,
+        messagesDelivered: session.messagesDelivered,
+        subscriptions: Array.from(session.subscriptions),
+      });
+    }
+  }
+
+  aedes.publish({
+    cmd: 'publish',
+    topic: SUBSCRIBER_STATS_TOPIC,
+    payload: Buffer.from(JSON.stringify({ timestamp: now, connections })),
+    qos: 0,
+    dup: false,
+    retain: false,
+  }, (err) => {
+    if (err) {
+      console.error('[BROKER] Failed to publish subscriber stats:', err);
+    }
+  });
+}
+
+function scheduleSubscriberStats(): void {
+  if (shuttingDown || subscriberStatsTimer) return;
+  subscriberStatsTimer = setTimeout(publishSubscriberStats, SUBSCRIBER_STATS_DEBOUNCE_MS);
+  subscriberStatsTimer.unref();
+}
+
+const subscriberStats = setInterval(publishSubscriberStats, SUBSCRIBER_STATS_INTERVAL_MS);
+
 // Graceful shutdown
 let shuttingDown = false;
 function shutdown(): void {
@@ -1004,6 +1079,8 @@ function shutdown(): void {
   shuttingDown = true;
   console.log('\n[SHUTDOWN] Closing MQTT broker...');
   clearInterval(maintenance);
+  clearInterval(subscriberStats);
+  clearTimeout(subscriberStatsTimer);
   blocklist.stop();
   httpServer.close();
   abuseDetector.shutdown();

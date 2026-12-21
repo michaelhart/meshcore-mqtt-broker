@@ -73,7 +73,7 @@ SUBSCRIBER_3=monitor:yet-another-password:3
 **Subscribe-only users** can read messages but cannot publish. They're useful for monitoring, debugging, and administrative dashboards.
 
 **Subscriber Roles**:
-- **Role 1 (Admin)**: Full access including `/internal` topics (contains PII), `$SYS/*` system topics, and ability to delete retained messages
+- **Role 1 (Admin)**: Full access including `/internal` topics (contains PII), `$SYS/*` system topics (including connected subscriber session and byte counters on `$SYS/broker/subscribers`), and ability to delete retained messages
 - **Role 2 (Full Access)**: Access to all public topics with no data filtering, cannot access `/internal` or `$SYS/*`
 - **Role 3 (Limited)**: Access to public topics only with sensitive data filtered (SNR, RSSI, score, stats, model, firmware_version removed from messages)
 
