@@ -18,7 +18,7 @@ import { disconnectExpiredPublishers, purgeBlockedRetained } from './maintenance
 import { MemoryStore } from './memory-store.js';
 import { KeyConnections, NewKeyLimiter, TokenBuckets } from './publish-limits.js';
 import { RateLimiter, rateLimitKey } from './rate-limiter.js';
-import { MAX_SUBSCRIPTIONS, MAX_TOPIC_LEVELS, checkPublishTopic, checkSubscribeTopic } from './topics.js';
+import { MAX_SUBSCRIPTIONS, MAX_TOPIC_LEVELS, checkPublishTopic, checkSubscribeTopic, parseRegions } from './topics.js';
 import type { PublishTopic } from './topics.js';
 import { WebSocketStream } from './websocket-stream.js';
 
@@ -94,6 +94,7 @@ interface SubscriberSession {
   logPrefix: string;
   username: string;
   role: SubscriberRole;
+  regions?: Set<string>; // Undefined: every region
   subscriptions: Set<string>;
   messagesDelivered: number;
 }
@@ -107,12 +108,14 @@ type BrokerClient = Omit<Client, 'id' | 'conn'> & {
 };
 
 // Load subscriber users from environment variables
-// Format: SUBSCRIBER_1=username:password:role:maxConnections, SUBSCRIBER_2=username:password:role:maxConnections, etc.
+// Format: SUBSCRIBER_1=username:password:role:maxConnections:regions, SUBSCRIBER_2=username:password:role:maxConnections:regions, etc.
 // Role: 1=admin (full+delete), 2=full_access (no hidden data), 3=limited (filtered data)
 // maxConnections: number for override, D or omit to use default
+// regions: comma-separated IATA codes to receive messages from, omit for every region
 const subscriberUsers = new Map<string, string>();
 const subscriberRoles = new Map<string, SubscriberRole>();
 const subscriberMaxConnections = new Map<string, number>();
+const subscriberRegions = new Map<string, Set<string>>();
 
 // Track active connections per subscriber username
 const subscriberActiveConnections = new Map<string, Set<WebSocketStream>>();
@@ -153,6 +156,14 @@ while (true) {
     }
     subscriberMaxConnections.set(username, maxConn);
     
+    const { regions, invalid } = parseRegions(parts[4]);
+    if (regions) {
+      subscriberRegions.set(username, regions);
+    }
+    if (invalid.length > 0) {
+      console.warn(`[CONFIG] Ignored invalid regions for ${username}: ${printable(invalid.join(', '))}`);
+    }
+
     // Initialize active connections set for this user
     subscriberActiveConnections.set(username, new Set());
     
@@ -161,7 +172,7 @@ while (true) {
       [SubscriberRole.FULL_ACCESS]: 'full_access', 
       [SubscriberRole.LIMITED]: 'limited'
     };
-    console.log(`[CONFIG] Loaded subscriber user: ${username} (role: ${roleNames[role]}, maxConnections: ${maxConn})`);
+    console.log(`[CONFIG] Loaded subscriber user: ${username} (role: ${roleNames[role]}, maxConnections: ${maxConn}, regions: ${regions ? [...regions].join(', ') || 'none' : 'all'})`);
   } else {
     console.warn(`[CONFIG] Invalid format for SUBSCRIBER_${subscriberIndex}`);
   }
@@ -306,6 +317,7 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
       logPrefix: `[S:${usernameStr}]`,
       username: usernameStr,
       role,
+      regions: subscriberRegions.get(usernameStr),
       subscriptions: new Set(),
       messagesDelivered: 0,
     };
@@ -706,6 +718,7 @@ function withoutFields(message: any, fields: string[], original: Buffer): Buffer
 /** What authorizeForward needs to know about one message, worked out once for all its receivers */
 interface ForwardInfo {
   topic: string;
+  location: string;
   payload: Buffer | string;
   adminOnly: boolean;
   hiddenFields?: string[];
@@ -719,6 +732,7 @@ function getForwardInfo(topic: string, payload: Buffer | string): ForwardInfo {
   const silenced = Buffer.isBuffer(payload) && silencedPayloads.has(payload);
   const info: ForwardInfo = {
     topic,
+    location: topic.split('/', 2)[1] ?? '',
     payload,
     adminOnly: topic.startsWith('$SYS/') || topic.includes('/internal') || topic.includes('/serial/'),
     stale: false,
@@ -778,6 +792,9 @@ function getPacketForSession(session: PublisherSession | SubscriberSession, pack
   if (session.type === ClientType.SUBSCRIBER && session.role !== SubscriberRole.ADMIN) {
     // Critical: /internal topics contain PII, /serial/* is remote access, $SYS/* is about the broker
     if (info.adminOnly) {
+      return null;
+    }
+    if (session.regions && !session.regions.has(info.location)) {
       return null;
     }
     if (session.role === SubscriberRole.LIMITED && info.hiddenFields) {

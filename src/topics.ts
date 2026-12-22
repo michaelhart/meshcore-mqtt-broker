@@ -57,6 +57,23 @@ export function validateLocation(raw: string): { location: string; error?: undef
   return { location: raw };
 }
 
+/**
+ * Parse a subscriber's comma-separated region list. Undefined means every region. Entries that
+ * are not a region are returned as invalid, so a list with only mistakes allows nothing.
+ */
+export function parseRegions(text: string | undefined): { regions?: Set<string>; invalid: string[] } {
+  if (!text?.trim()) return { invalid: [] };
+  const entries = text.split(',').map(entry => entry.trim()).filter(Boolean);
+  const regions = new Set<string>();
+  const invalid: string[] = [];
+  for (const entry of entries) {
+    const { location } = validateLocation(entry.toUpperCase());
+    if (location === undefined) invalid.push(entry);
+    else regions.add(location);
+  }
+  return { regions, invalid };
+}
+
 /** Check a publisher's publish topic. Returns the normalized topic, or why it is refused. */
 export function checkPublishTopic(topic: string, publicKey: string): PublishTopic | string {
   // Required format: meshcore/{IATA}/{PUBLIC_KEY}/{packets|status|raw|serial/responses}

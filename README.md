@@ -62,12 +62,13 @@ MQTT_HOST=0.0.0.0
 AUTH_EXPECTED_AUDIENCE=mqtt.yourdomain.com
 
 # Subscribe-Only Users (read-only monitoring accounts)
-# Format: SUBSCRIBER_N=username:password:role
+# Format: SUBSCRIBER_N=username:password:role:maxConnections:regions
 # Role: 1=admin (full access + delete + PII), 2=full_access (no filtering), 3=limited (filtered)
 # Add as many as you need by incrementing the number
 SUBSCRIBER_1=admin:your-secure-password-here:1
 SUBSCRIBER_2=viewer:another-secure-password:2
 SUBSCRIBER_3=monitor:yet-another-password:3
+SUBSCRIBER_4=regional:one-more-password:2:D:SEA,PDX
 ```
 
 **Subscribe-only users** can read messages but cannot publish. They're useful for monitoring, debugging, and administrative dashboards.
@@ -76,6 +77,8 @@ SUBSCRIBER_3=monitor:yet-another-password:3
 - **Role 1 (Admin)**: Full access including `/internal` topics (contains PII), `$SYS/*` system topics (including connected subscriber session and byte counters on `$SYS/broker/subscribers`), and ability to delete retained messages
 - **Role 2 (Full Access)**: Access to all public topics with no data filtering, cannot access `/internal` or `$SYS/*`
 - **Role 3 (Limited)**: Access to public topics only with sensitive data filtered (SNR, RSSI, score, stats, model, firmware_version removed from messages)
+
+**Regions**: The optional fifth field lists the IATA codes a subscriber receives messages from. Without it, a subscriber receives every region. Wildcard subscriptions such as `meshcore/#` are accepted and deliver only the listed regions. Role 1 always receives every region.
 
 **Sessions**: The broker carries a live feed. Every session is a clean session, so nothing is queued for clients that are disconnected. A subscriber that falls more than 32 MB behind is disconnected.
 
@@ -171,7 +174,7 @@ Messages from publishers are never retained.
 
 All published messages must be valid JSON and contain an `origin_id` field matching your authenticated public key. In the future, this requirement and the origin_id field may be removed, as they are a part of the MQTT session. For now, this is largely for backwards compatibility.
 
-Subscribers (read-only users) can subscribe to any topic including wildcards like `meshcore/#`.
+Subscribers (read-only users) can subscribe to any topic including wildcards like `meshcore/#`. Their role and regions decide which messages they receive.
 
 
 ## Deployment

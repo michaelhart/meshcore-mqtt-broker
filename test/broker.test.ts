@@ -230,6 +230,13 @@ class TestMqttClient {
     return decodePublish(pkt);
   }
 
+  /** Every message received so far that nothing waited for */
+  takePublishes(): { topic: string; payload: string }[] {
+    const publishes = this.inbox.filter(p => p.type === 3).map(decodePublish);
+    this.inbox = this.inbox.filter(p => p.type !== 3);
+    return publishes;
+  }
+
   close(): void {
     this.ws.terminate();
   }
@@ -549,6 +556,61 @@ describe('Broker end-to-end limits and authorization', () => {
       );
     } finally {
       for (const c of openClients) c.close();
+      await broker.stop();
+    }
+  });
+
+  it('delivers only the listed regions to a subscriber, whatever it subscribes to', async () => {
+    const broker = await startBroker({
+      SUBSCRIBER_1: 'admin:secret:1:5:SEA',
+      SUBSCRIBER_2: 'regional:pass:2:5:SEA,PDX',
+      SUBSCRIBER_3: 'limited:pass:3:D:SEA',
+      SUBSCRIBER_4: 'everything:pass:2:5',
+      SUBSCRIBER_5: 'mistake:pass:2:5:seattle',
+    });
+    const clients: TestMqttClient[] = [];
+    try {
+      const topics: Record<string, string[]> = {
+        admin: ['meshcore/#'],
+        regional: ['meshcore/#', 'meshcore/LAX/+/packets', '+/LAX/#'],
+        limited: ['#'],
+        everything: ['meshcore/#'],
+        mistake: ['meshcore/#', 'meshcore/SEA/#'],
+      };
+      const subscribers: Record<string, TestMqttClient> = {};
+      for (const [name, filters] of Object.entries(topics)) {
+        const { client, connack } = await TestMqttClient.connect(broker.port, name, name, name === 'admin' ? 'secret' : 'pass');
+        clients.push(client);
+        assert.equal(connack, 0);
+        assert.deepEqual(await client.subscribe(filters), filters.map(() => 0));
+        subscribers[name] = client;
+      }
+
+      const k = makeKeypair();
+      const { client: pub, connack } = await TestMqttClient.connect(broker.port, 'pub', `v1_${k.pubHex}`, k.makeToken());
+      clients.push(pub);
+      assert.equal(connack, 0);
+      const sent = ['LAX', 'SEA', 'test', 'PDX'].flatMap(region =>
+        ['raw', 'packets', 'status'].map(subtopic => `meshcore/${region}/${k.pubHex}/${subtopic}`));
+      for (const topic of sent) {
+        pub.send(mqttPublish(topic, JSON.stringify({ origin_id: k.pubHex, SNR: 9 })));
+      }
+
+      // The unrestricted subscribers have the last message, so the others were offered them all
+      const last = sent[sent.length - 1];
+      await subscribers.admin.nextPublish(m => m.topic === last);
+      await subscribers.everything.nextPublish(m => m.topic === last);
+      await new Promise(resolve => setTimeout(resolve, 200));
+
+      const received = (name: string) => new Set(subscribers[name].takePublishes().map(m => m.topic.split('/')[1]));
+      assert.deepEqual(received('admin'), new Set(['LAX', 'SEA', 'test', 'PDX']));
+      assert.deepEqual(received('everything'), new Set(['LAX', 'SEA', 'test', 'PDX']));
+      assert.deepEqual(received('regional'), new Set(['SEA', 'PDX']));
+      assert.deepEqual(received('limited'), new Set(['SEA']));
+      assert.deepEqual(received('mistake'), new Set());
+      assert.match(broker.logs.join(''), /Ignored invalid regions for mistake: seattle/);
+    } finally {
+      for (const c of clients) c.close();
       await broker.stop();
     }
   });

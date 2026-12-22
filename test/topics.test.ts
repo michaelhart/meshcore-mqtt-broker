@@ -6,6 +6,7 @@ import {
   MAX_TOPIC_LENGTH,
   checkPublishTopic,
   checkSubscribeTopic,
+  parseRegions,
 } from '../src/topics.js';
 
 const KEY = '7E7662676F7F0850A8A355BAAFBFC1EB7B4174C340442D7D7161C9474A2C9400';
@@ -139,5 +140,22 @@ describe('checkSubscribeTopic', () => {
       checkSubscribeTopic(`meshcore/LAX/${KEY}/serial/commands`, true, KEY, held) ?? '',
       /limit exceeded/i,
     );
+  });
+});
+
+describe('parseRegions', () => {
+  it('means every region when left out', () => {
+    assert.deepEqual(parseRegions(undefined), { invalid: [] });
+    assert.deepEqual(parseRegions('  '), { invalid: [] });
+  });
+
+  it('normalizes codes and reports the ones that are not a region', () => {
+    assert.deepEqual(parseRegions('sea, PDX ,TEST,SEA'), { regions: new Set(['SEA', 'PDX', 'test']), invalid: [] });
+    assert.deepEqual(parseRegions('SEA,XXX,seattle'), { regions: new Set(['SEA']), invalid: ['XXX', 'seattle'] });
+  });
+
+  it('allows nothing when no entry is valid', () => {
+    assert.deepEqual(parseRegions('seattle'), { regions: new Set(), invalid: ['seattle'] });
+    assert.deepEqual(parseRegions(','), { regions: new Set(), invalid: [] });
   });
 });
