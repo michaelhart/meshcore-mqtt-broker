@@ -7,6 +7,9 @@ import {
   checkPublishTopic,
   checkSubscribeTopic,
   parseRegions,
+  parseTopicRule,
+  topicMatches,
+  topicsOverlap,
 } from '../src/topics.js';
 
 const KEY = '7E7662676F7F0850A8A355BAAFBFC1EB7B4174C340442D7D7161C9474A2C9400';
@@ -157,5 +160,54 @@ describe('parseRegions', () => {
   it('allows nothing when no entry is valid', () => {
     assert.deepEqual(parseRegions('seattle'), { regions: new Set(), invalid: ['seattle'] });
     assert.deepEqual(parseRegions(','), { regions: new Set(), invalid: [] });
+  });
+});
+
+describe('parseTopicRule and topicMatches', () => {
+  const matches = (rule: string, topic: string) => topicMatches(parseTopicRule(rule), topic.split('/'));
+
+  it('matches single values, + and #', () => {
+    assert.equal(matches('meshcore/+/+/status', `meshcore/SEA/${KEY}/status`), true);
+    assert.equal(matches('meshcore/+/+/status', `meshcore/SEA/${KEY}/packets`), false);
+    assert.equal(matches('meshcore/+/+', `meshcore/SEA/${KEY}/status`), false);
+    assert.equal(matches('meshcore/SEA/#', `meshcore/SEA/${KEY}/status`), true);
+    assert.equal(matches('meshcore/SEA/#', `meshcore/PDX/${KEY}/status`), false);
+    assert.equal(matches('#', 'anything/at/all'), true);
+  });
+
+  it('matches a list of values in any level', () => {
+    const rule = 'meshcore/{SEA,PDX}/+/{packets,status}';
+    assert.equal(matches(rule, `meshcore/SEA/${KEY}/packets`), true);
+    assert.equal(matches(rule, `meshcore/PDX/${KEY}/status`), true);
+    assert.equal(matches(rule, `meshcore/LAX/${KEY}/packets`), false);
+    assert.equal(matches(rule, `meshcore/SEA/${KEY}/raw`), false);
+  });
+
+  it('matches a filter only if it covers all of it', () => {
+    assert.equal(matches('meshcore/+/+/raw', 'meshcore/+/+/raw'), true);
+    assert.equal(matches('meshcore/+/+/raw', 'meshcore/SEA/+/raw'), true);
+    assert.equal(matches('meshcore/LAX/#', 'meshcore/LAX/#'), true);
+    assert.equal(matches('meshcore/LAX/#', 'meshcore/+/+/raw'), false);
+    assert.equal(matches('meshcore/+/+/raw', 'meshcore/#'), false);
+    assert.equal(matches('meshcore/+', 'meshcore/#'), false);
+  });
+
+  it('tells whether a filter covers anything a rule allows', () => {
+    const overlap = (rule: string, filter: string) => topicsOverlap(parseTopicRule(rule), filter.split('/'));
+    for (const filter of ['#', 'meshcore/#', 'meshcore/SEA/#', '+/+/+/+', 'meshcore/+/+/packets', `meshcore/PDX/${KEY}/packets`, 'meshcore/SEA/+/packets/#']) {
+      assert.equal(overlap('meshcore/{SEA,PDX}/+/packets', filter), true, filter);
+    }
+    for (const filter of ['meshcore/LAX/#', 'meshcore/+/+/raw', 'meshcore/SEA', 'meshcore/+/+', 'meshcore/SEA/+/packets/+', '$SYS/#']) {
+      assert.equal(overlap('meshcore/{SEA,PDX}/+/packets', filter), false, filter);
+    }
+    assert.equal(overlap('#', 'meshcore/+/+/raw'), true);
+    assert.equal(overlap('meshcore/SEA/#', 'meshcore/SEA'), true);
+  });
+
+  it('refuses anything it could misread', () => {
+    for (const rule of ['', 'meshcore//status', 'meshcore/#/status', 'meshcore/SEA,PDX/#', 'meshcore/{SEA/#', 'meshcore/{}/#',
+      'meshcore/{SEA,}/#', 'meshcore/{SEA,+}/#', 'meshcore/{SEA, PDX}/#', 'meshcore/SEA#', 'meshcore/S+A/#', 'a\u0000b', 'x'.repeat(1025)]) {
+      assert.throws(() => parseTopicRule(rule), /invalid topic/, rule);
+    }
   });
 });

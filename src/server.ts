@@ -1,4 +1,3 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import type { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -18,7 +17,9 @@ import { disconnectExpiredPublishers, purgeBlockedRetained } from './maintenance
 import { MemoryStore } from './memory-store.js';
 import { KeyConnections, NewKeyLimiter, TokenBuckets } from './publish-limits.js';
 import { RateLimiter, rateLimitKey } from './rate-limiter.js';
-import { MAX_SUBSCRIPTIONS, MAX_TOPIC_LEVELS, checkPublishTopic, checkSubscribeTopic, parseRegions } from './topics.js';
+import { SubscriberRole, Subscribers, acceptsPassword, loadEnvSubscribers, mayReceive, maySubscribe } from './subscribers.js';
+import type { Subscriber } from './subscribers.js';
+import { MAX_SUBSCRIPTIONS, MAX_TOPIC_LEVELS, checkPublishTopic, checkSubscribeTopic } from './topics.js';
 import type { PublishTopic } from './topics.js';
 import { WebSocketStream } from './websocket-stream.js';
 
@@ -48,6 +49,8 @@ const MAX_CACHED_TOPICS = 16;
 
 const MAINTENANCE_INTERVAL_MS = 60000;
 const SUBSCRIBER_STATS_TOPIC = '$SYS/broker/subscribers';
+// An admin publishes a subscriber list here
+const SUBSCRIBER_LIST_TOPIC = '$SYS/broker/subscribers/set';
 const SUBSCRIBER_STATS_INTERVAL_MS = 10000;
 const SUBSCRIBER_STATS_DEBOUNCE_MS = 500;
 // How long after a publisher's last status an older one is still recognized
@@ -71,13 +74,6 @@ enum ClientType {
   PUBLISHER = 'publisher'
 }
 
-// Subscriber roles
-enum SubscriberRole {
-  ADMIN = 1,           // Full access + can delete retained messages
-  FULL_ACCESS = 2,     // Full access, no hidden data
-  LIMITED = 3          // All access but with hidden/sensitive data filtered
-}
-
 interface PublisherSession {
   type: ClientType.PUBLISHER;
   logPrefix: string;
@@ -93,8 +89,8 @@ interface SubscriberSession {
   type: ClientType.SUBSCRIBER;
   logPrefix: string;
   username: string;
-  role: SubscriberRole;
-  regions?: Set<string>; // Undefined: every region
+  password: string; // To check it against a new list
+  account: Subscriber;
   subscriptions: Set<string>;
   messagesDelivered: number;
 }
@@ -107,84 +103,16 @@ type BrokerClient = Omit<Client, 'id' | 'conn'> & {
   _disconnected?: boolean;
 };
 
-// Load subscriber users from environment variables
-// Format: SUBSCRIBER_1=username:password:role:maxConnections:regions, SUBSCRIBER_2=username:password:role:maxConnections:regions, etc.
-// Role: 1=admin (full+delete), 2=full_access (no hidden data), 3=limited (filtered data)
-// maxConnections: number for override, D or omit to use default
-// regions: comma-separated IATA codes to receive messages from, omit for every region
-const subscriberUsers = new Map<string, string>();
-const subscriberRoles = new Map<string, SubscriberRole>();
-const subscriberMaxConnections = new Map<string, number>();
-const subscriberRegions = new Map<string, Set<string>>();
-
-// Track active connections per subscriber username
-const subscriberActiveConnections = new Map<string, Set<WebSocketStream>>();
-
-let subscriberIndex = 1;
-while (true) {
-  const subscriberEnvVar = process.env[`SUBSCRIBER_${subscriberIndex}`];
-  if (!subscriberEnvVar) {
-    break;
-  }
-  
-  const parts = subscriberEnvVar.split(':').map(s => s.trim());
-  const username = parts[0];
-  const password = parts[1];
-  const roleStr = parts[2];
-  const maxConnStr = parts[3];
-  
-  if (username && password) {
-    subscriberUsers.set(username, password);
-    
-    // Parse and store role (default to LIMITED if not specified or invalid)
-    let role = SubscriberRole.LIMITED;
-    if (roleStr) {
-      const roleNum = parseInt(roleStr);
-      if (roleNum === 1 || roleNum === 2 || roleNum === 3) {
-        role = roleNum as SubscriberRole;
-      }
-    }
-    subscriberRoles.set(username, role);
-    
-    // Parse and store max connections (D or empty = default, number = override)
-    let maxConn = subscriberConfig.defaultMaxConnections;
-    if (maxConnStr && maxConnStr.toUpperCase() !== 'D') {
-      const parsedMax = parseInt(maxConnStr);
-      if (!isNaN(parsedMax) && parsedMax > 0) {
-        maxConn = parsedMax;
-      }
-    }
-    subscriberMaxConnections.set(username, maxConn);
-    
-    const { regions, invalid } = parseRegions(parts[4]);
-    if (regions) {
-      subscriberRegions.set(username, regions);
-    }
-    if (invalid.length > 0) {
-      console.warn(`[CONFIG] Ignored invalid regions for ${username}: ${printable(invalid.join(', '))}`);
-    }
-
-    // Initialize active connections set for this user
-    subscriberActiveConnections.set(username, new Set());
-    
-    const roleNames = {
-      [SubscriberRole.ADMIN]: 'admin',
-      [SubscriberRole.FULL_ACCESS]: 'full_access', 
-      [SubscriberRole.LIMITED]: 'limited'
-    };
-    console.log(`[CONFIG] Loaded subscriber user: ${username} (role: ${roleNames[role]}, maxConnections: ${maxConn}, regions: ${regions ? [...regions].join(', ') || 'none' : 'all'})`);
-  } else {
-    console.warn(`[CONFIG] Invalid format for SUBSCRIBER_${subscriberIndex}`);
-  }
-  
-  subscriberIndex++;
-}
-
-if (subscriberUsers.size === 0) {
+const envSubscribers = loadEnvSubscribers(process.env, subscriberConfig.defaultMaxConnections);
+if (envSubscribers.size === 0) {
   console.log('[CONFIG] No subscriber users configured');
 } else {
   console.log(`[CONFIG] Default max connections per subscriber: ${subscriberConfig.defaultMaxConnections}`);
 }
+const subscribers = new Subscribers(envSubscribers, process.env.SUBSCRIBERS_PATH?.trim() || '/data/subscribers.json', subscriberConfig.defaultMaxConnections);
+
+// Track active connections per subscriber username, oldest first
+const subscriberActiveConnections = new Map<string, Set<WebSocketStream>>();
 
 // Counters for the periodic status line
 const counters = {
@@ -239,11 +167,6 @@ function getClientLogPrefix(client: BrokerClient | null | undefined): string {
   return client.session?.logPrefix ?? `[C:${printable(client.id, 64)}]`;
 }
 
-function samePassword(given: string, expected: string): boolean {
-  const digest = (value: string) => createHash('sha256').update(value).digest();
-  return timingSafeEqual(digest(given), digest(expected));
-}
-
 // Connections that need no (further) failure recorded when they close
 const failureRecorded = new WeakSet<WebSocketStream>();
 // Connections refused or closed because of the blocklist, logged at debug level only
@@ -284,9 +207,14 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
   };
 
   // Check if this is a subscriber login
-  const expectedPassword = subscriberUsers.get(usernameStr);
-  if (expectedPassword !== undefined) {
-    if (!samePassword(passwordStr, expectedPassword)) {
+  const account = subscribers.get(usernameStr);
+  if (account) {
+    // Turned off by an admin. Not a failed login, which would count against everyone behind the address.
+    if (account.passwords.length === 0) {
+      failureRecorded.add(stream);
+      return reject(`Subscriber is turned off (${usernameStr})`);
+    }
+    if (!acceptsPassword(account, passwordStr)) {
       recordFailedLogin(stream);
       return reject(`Subscriber authentication failed - Invalid password (${usernameStr})`);
     }
@@ -296,8 +224,9 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
 
     // Check connection limit before allowing. A connection with the same client ID
     // does not count, because this one replaces it.
-    const maxConn = subscriberMaxConnections.get(usernameStr) || subscriberConfig.defaultMaxConnections;
-    const activeConns = subscriberActiveConnections.get(usernameStr)!;
+    const { role, maxConnections: maxConn } = account;
+    const activeConns = subscriberActiveConnections.get(usernameStr) ?? new Set();
+    subscriberActiveConnections.set(usernameStr, activeConns);
     const others = [...activeConns].filter(conn => conn.client?.id !== clientId).length;
     if (others >= maxConn) {
       failureRecorded.add(stream);
@@ -310,14 +239,13 @@ function logIn(client: BrokerClient, usernameStr: string, passwordStr: string): 
       scheduleSubscriberStats();
     });
 
-    const role = subscriberRoles.get(usernameStr) || SubscriberRole.LIMITED;
     client.id = clientId;
     client.session = {
       type: ClientType.SUBSCRIBER,
       logPrefix: `[S:${usernameStr}]`,
       username: usernameStr,
-      role,
-      regions: subscriberRegions.get(usernameStr),
+      password: passwordStr,
+      account,
       subscriptions: new Set(),
       messagesDelivered: 0,
     };
@@ -506,8 +434,17 @@ function getTrustMetrics(trustState: ClientTrustState) {
 
 /** Returns why a subscriber may not publish this, or undefined if it may */
 function checkSubscriberPublish(session: SubscriberSession, packet: { topic: string; retain: boolean; payload: Buffer | string }): string | undefined {
-  if (session.role !== SubscriberRole.ADMIN) {
+  if (session.account.role !== SubscriberRole.ADMIN) {
     return 'Subscriber clients are subscribe-only';
+  }
+
+  // Admin subscribers (role 1) can replace the list of all other subscribers. A refused list
+  // is reported on SUBSCRIBER_STATS_TOPIC and does not end the session.
+  if (packet.topic === SUBSCRIBER_LIST_TOPIC) {
+    packet.retain = false;
+    if (subscribers.replace(packet.payload.toString())) applySubscriberChanges();
+    scheduleSubscriberStats();
+    return undefined;
   }
 
   // Admin subscribers (role 1) can publish empty retained messages to delete them
@@ -527,6 +464,26 @@ function checkSubscriberPublish(session: SubscriberSession, packet: { topic: str
   }
 
   return 'Subscriber clients are subscribe-only';
+}
+
+/** Make open connections follow the new subscriber list */
+function applySubscriberChanges(): void {
+  for (const [username, conns] of subscriberActiveConnections) {
+    const account = subscribers.get(username);
+    let kept = 0;
+    for (const stream of [...conns]) {
+      const session = (stream.client as BrokerClient | undefined)?.session;
+      if (session?.type !== ClientType.SUBSCRIBER) continue;
+      if (account && kept < account.maxConnections && acceptsPassword(account, session.password)) {
+        session.account = account;
+        kept++;
+        continue;
+      }
+      stream.closeReason ||= 'subscriber access changed';
+      stream.closeDelayMs = 0;
+      stream.destroy();
+    }
+  }
 }
 
 // Messages each publisher has left to send, shared by all its connections
@@ -671,10 +628,15 @@ aedes.authorizeSubscribe = (aedesClient, subscription, callback) => {
     return;
   }
 
-  // Subscriber clients can subscribe to any valid topic (they're listeners).
-  // authorizeForward decides what each role gets to see.
+  // Subscriber clients can subscribe to any filter that covers something they may receive, and
+  // authorizeForward leaves out the rest. Other filters are refused in the SUBACK (0x80), which
+  // keeps the connection and its other subscriptions.
   if (isPublisher) {
     session.subscriptions.add(subscription.topic);
+  } else if (!maySubscribe(session.account, subscription.topic.split('/'))) {
+    debug(() => `${session.logPrefix} [AUTHZ] ✗ Subscribe refused -> ${printable(subscription.topic)}`);
+    callback(null, null);
+    return;
   } else {
     session.subscriptions.add(subscription.topic);
     scheduleSubscriberStats();
@@ -718,7 +680,7 @@ function withoutFields(message: any, fields: string[], original: Buffer): Buffer
 /** What authorizeForward needs to know about one message, worked out once for all its receivers */
 interface ForwardInfo {
   topic: string;
-  location: string;
+  levels: string[];
   payload: Buffer | string;
   adminOnly: boolean;
   hiddenFields?: string[];
@@ -732,7 +694,7 @@ function getForwardInfo(topic: string, payload: Buffer | string): ForwardInfo {
   const silenced = Buffer.isBuffer(payload) && silencedPayloads.has(payload);
   const info: ForwardInfo = {
     topic,
-    location: topic.split('/', 2)[1] ?? '',
+    levels: topic.split('/'),
     payload,
     adminOnly: topic.startsWith('$SYS/') || topic.includes('/internal') || topic.includes('/serial/'),
     stale: false,
@@ -784,20 +746,20 @@ function getPacketForSession(session: PublisherSession | SubscriberSession, pack
   }
   const info = lastForward;
 
-  // Drop silenced messages and stale status messages
-  if (info.silenced || info.stale) {
+  // Drop silenced messages and stale status messages. Subscriber lists are for the broker only.
+  if (info.silenced || info.stale || info.topic === SUBSCRIBER_LIST_TOPIC) {
     return null;
   }
 
-  if (session.type === ClientType.SUBSCRIBER && session.role !== SubscriberRole.ADMIN) {
+  if (session.type === ClientType.SUBSCRIBER && session.account.role !== SubscriberRole.ADMIN) {
     // Critical: /internal topics contain PII, /serial/* is remote access, $SYS/* is about the broker
     if (info.adminOnly) {
       return null;
     }
-    if (session.regions && !session.regions.has(info.location)) {
+    if (!mayReceive(session.account, info.levels)) {
       return null;
     }
-    if (session.role === SubscriberRole.LIMITED && info.hiddenFields) {
+    if (session.account.role === SubscriberRole.LIMITED && info.hiddenFields) {
       info.limitedPayload ??= withoutFields(
         info.message === undefined ? parseMessage(packet.payload) : info.message,
         info.hiddenFields,
@@ -943,8 +905,8 @@ httpServer.listen(WS_PORT, HOST, () => {
   console.log(`WebSocket MQTT listening on: ws://${HOST}:${WS_PORT}`);
   console.log('');
   console.log('Authentication Modes:');
-  console.log(`  1. Subscribers (Subscribe-only): ${subscriberUsers.size} user(s) configured`);
-  console.log('     Usernames:', Array.from(subscriberUsers.keys()).join(', '));
+  console.log(`  1. Subscribers (Subscribe-only): ${envSubscribers.size} user(s) configured`);
+  console.log('     Usernames:', Array.from(envSubscribers.keys()).join(', '));
   console.log('');
   console.log('  2. Publishers (Publish-only):');
   console.log('     Username: v1_{PUBLIC_KEY}');
@@ -1024,11 +986,11 @@ const maintenance = setInterval(() => {
   const memory = process.memoryUsage();
   const perSecond = (count: number) => (count / seconds).toFixed(1);
   const mb = (bytes: number) => `${Math.round(bytes / MB)}MB`;
-  const subscribers = [...subscriberActiveConnections.values()].reduce((sum, conns) => sum + conns.size, 0);
-  const publishers = [...streams].filter(stream => stream.authenticated).length - subscribers;
+  const subscriberCount = [...subscriberActiveConnections.values()].reduce((sum, conns) => sum + conns.size, 0);
+  const publishers = [...streams].filter(stream => stream.authenticated).length - subscriberCount;
 
   console.log(
-    `[STATS] publishers=${publishers} subscribers=${subscribers} sockets=${wsServer.clients.size}`
+    `[STATS] publishers=${publishers} subscribers=${subscriberCount} sockets=${wsServer.clients.size}`
     + ` in=${perSecond(counters.received)}/s (${perSecond(counters.receivedBytes / KB)}KB/s) out=${perSecond(counters.delivered)}/s`
     + ` denied=${counters.denied} logins=${counters.logins} failedLogins=${counters.failedLogins} slowClients=${counters.slowClients}`
     + ` addressLimited=${counters.addressLimited} newKeysRefused=${counters.newKeysRefused} clockAhead=${counters.clockAhead} blocked=${counters.blocked}`
@@ -1057,7 +1019,7 @@ function publishSubscriberStats(): void {
       connections.push({
         clientId: client.id,
         username: session.username,
-        role: session.role,
+        role: session.account.role,
         connectedAt: stream.connectedAt,
         bytesReceived: stream.bytesReceived,
         bytesSent: stream.bytesSent,
@@ -1070,7 +1032,7 @@ function publishSubscriberStats(): void {
   aedes.publish({
     cmd: 'publish',
     topic: SUBSCRIBER_STATS_TOPIC,
-    payload: Buffer.from(JSON.stringify({ timestamp: now, connections })),
+    payload: Buffer.from(JSON.stringify({ timestamp: now, connections, list: { version: subscribers.version, error: subscribers.error } })),
     qos: 0,
     dup: false,
     retain: false,

@@ -80,6 +80,30 @@ SUBSCRIBER_4=regional:one-more-password:2:D:SEA,PDX
 
 **Regions**: The optional fifth field lists the IATA codes a subscriber receives messages from. Without it, a subscriber receives every region. Wildcard subscriptions such as `meshcore/#` are accepted and deliver only the listed regions. Role 1 always receives every region.
 
+**Managed subscribers**: Instead of editing `SUBSCRIBER_N`, an admin (role 1) can publish the full list of subscribers to `$SYS/broker/subscribers/set`:
+
+```json
+{
+  "version": "42",
+  "subscribers": [
+    {
+      "username": "viewer",
+      "passwords": ["<salt>:<hex SHA-256 of salt + password>"],
+      "role": 2,
+      "maxConnections": 2,
+      "allow": ["meshcore/+/+/status", "meshcore/{SEA,PDX}/+/packets"],
+      "deny": []
+    }
+  ]
+}
+```
+
+- `allow` and `deny` are topic filters, where a level can also be a list such as `{SEA,PDX}`. A subscriber receives what `allow` matches and `deny` does not.
+- The list replaces every `SUBSCRIBER_N` entry except role 1, and applies to open connections right away. An invalid list is refused as a whole.
+- Any of the `passwords` works, so a new one can overlap with the old one. With none, the subscriber cannot log in. Use long random passwords.
+- `$SYS/broker/subscribers` reports the `version` in use, and why the last list was refused.
+- The list is kept in `SUBSCRIBERS_PATH` (default `/data/subscribers.json`) for the next start. Publish an empty message to go back to `SUBSCRIBER_N`.
+
 **Sessions**: The broker carries a live feed. Every session is a clean session, so nothing is queued for clients that are disconnected. A subscriber that falls more than 32 MB behind is disconnected.
 
 **Client addresses**: Limits count connections by client address. A connection may name another client address (`CF-Connecting-IP`) only if it comes from an address in `TRUSTED_PROXIES` (default: this machine and Docker's bridge networks, `127.0.0.0/8,::1/128,172.16.0.0/12`). Set it to the address your proxy or Cloudflare Tunnel connects from. Anything else is counted by its own address, private networks included. When `TRUST_X_FORWARDED_FOR=true`, the broker reads the rightmost `X-Forwarded-For` entry that is not a trusted proxy instead of `CF-Connecting-IP`.
@@ -174,7 +198,7 @@ Messages from publishers are never retained.
 
 All published messages must be valid JSON and contain an `origin_id` field matching your authenticated public key. In the future, this requirement and the origin_id field may be removed, as they are a part of the MQTT session. For now, this is largely for backwards compatibility.
 
-Subscribers (read-only users) can subscribe to any topic including wildcards like `meshcore/#`. Their role and regions decide which messages they receive.
+Subscribers (read-only users) can subscribe to any topic including wildcards like `meshcore/#`. Their role and regions (or `allow` and `deny`) decide which messages they receive. A subscription that could not deliver anything is refused in the SUBACK (`0x80`), without closing the connection.
 
 
 ## Deployment

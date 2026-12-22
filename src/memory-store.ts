@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { topicMatches } from './topics.js';
 
 interface StoredPacket {
   topic: string;
@@ -24,17 +25,6 @@ function ready<T>(value: T): PromiseLike<T> {
 
 function lastLevel(topic: string): string {
   return topic.slice(topic.lastIndexOf('/') + 1);
-}
-
-/** MQTT topic filter match ('+' is one level, '#' is the rest). Retained topics never start with '$'. */
-function topicMatches(filter: string[], topic: string): boolean {
-  const levels = topic.split('/');
-  for (let i = 0; i < filter.length; i++) {
-    if (filter[i] === '#') return true;
-    if (i >= levels.length) return false;
-    if (filter[i] !== '+' && filter[i] !== levels[i]) return false;
-  }
-  return filter.length === levels.length;
 }
 
 /**
@@ -109,7 +99,7 @@ export class MemoryStore {
 
       const filter = pattern.split('/');
       for (const [topic, packet] of this.retained) {
-        if (topicMatches(filter, topic)) yield packet;
+        if (topicMatches(filter, topic.split('/'))) yield packet;
       }
     }
   }

@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { WebSocket } from 'ws';
+import { hashPassword } from '../src/subscribers.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'broker-int-test-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -272,6 +273,7 @@ async function startBroker(envOverrides: Record<string, string> = {}): Promise<{
       ABUSE_PERSISTENCE_INTERVAL_MS: '300000',
       BLOCKLIST_PATH: join(dir, `blocklist-${id}.txt`),
       BLOCKLIST_HITS_PATH: join(dir, `hits-${id}.jsonl`),
+      SUBSCRIBERS_PATH: join(dir, `subscribers-${id}.json`),
       ...envOverrides,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -570,19 +572,20 @@ describe('Broker end-to-end limits and authorization', () => {
     });
     const clients: TestMqttClient[] = [];
     try {
-      const topics: Record<string, string[]> = {
-        admin: ['meshcore/#'],
-        regional: ['meshcore/#', 'meshcore/LAX/+/packets', '+/LAX/#'],
-        limited: ['#'],
-        everything: ['meshcore/#'],
-        mistake: ['meshcore/#', 'meshcore/SEA/#'],
+      // What each subscribes to, and the answer: 128 where it could not get anything
+      const topics: Record<string, [string, number][]> = {
+        admin: [['meshcore/#', 0]],
+        regional: [['meshcore/#', 0], ['meshcore/LAX/+/packets', 128], ['+/LAX/#', 128]],
+        limited: [['#', 0]],
+        everything: [['meshcore/#', 0]],
+        mistake: [['meshcore/#', 128], ['meshcore/SEA/#', 128]],
       };
       const subscribers: Record<string, TestMqttClient> = {};
       for (const [name, filters] of Object.entries(topics)) {
         const { client, connack } = await TestMqttClient.connect(broker.port, name, name, name === 'admin' ? 'secret' : 'pass');
         clients.push(client);
         assert.equal(connack, 0);
-        assert.deepEqual(await client.subscribe(filters), filters.map(() => 0));
+        assert.deepEqual(await client.subscribe(filters.map(([filter]) => filter)), filters.map(([, answer]) => answer));
         subscribers[name] = client;
       }
 
@@ -612,6 +615,194 @@ describe('Broker end-to-end limits and authorization', () => {
     } finally {
       for (const c of clients) c.close();
       await broker.stop();
+    }
+  });
+});
+
+describe('Managed subscribers', () => {
+  const SET = '$SYS/broker/subscribers/set';
+  const STATS = '$SYS/broker/subscribers';
+  const entry = (username: string, passwords: string[], allow: string[], more: object = {}) =>
+    ({ username, passwords: passwords.map(p => hashPassword(p)), role: 2, maxConnections: 2, allow, ...more });
+
+  /** A broker with an admin connected, and helpers for the list and for other clients */
+  async function setUp(env: Record<string, string> = {}) {
+    const broker = await startBroker({ SUBSCRIBER_1: 'admin:secret:1:5', SUBSCRIBER_2: 'fromenv:envpass:2:2', ...env });
+    const clients: TestMqttClient[] = [];
+    const connect = async (username: string, password: string, ip = '198.51.100.7') => {
+      const { client, connack } = await TestMqttClient.connect(broker.port, `c${clients.length}`, username, password, { 'cf-connecting-ip': ip });
+      clients.push(client);
+      return { client, accepted: connack === 0 };
+    };
+    const { client: admin } = await connect('admin', 'secret', '198.51.100.1');
+    await admin.subscribe([STATS]);
+    /** The next report that fits. Older ones are dropped, so each call sees what happened since the last. */
+    const stats = async (wanted: (list: { version: string | null; error?: string }, snapshot: any) => boolean) => {
+      for (;;) {
+        const snapshot = JSON.parse((await admin.nextPublish(m => m.topic === STATS, 3000)).payload);
+        if (wanted(snapshot.list, snapshot)) return snapshot;
+      }
+    };
+    const send = (version: string, subscribers: unknown) => admin.send(mqttPublish(SET, JSON.stringify({ version, subscribers })));
+    const apply = async (version: string, subscribers: unknown) => {
+      send(version, subscribers);
+      return stats(list => list.version === version && !list.error);
+    };
+    const stop = async () => {
+      for (const c of clients) c.close();
+      await broker.stop();
+    };
+    return { broker, admin, connect, stats, send, apply, stop };
+  }
+
+  it('replaces SUBSCRIBER_N, filters by allow and deny, and is not passed on', async () => {
+    const t = await setUp();
+    try {
+      assert.equal((await t.stats(() => true)).list.version, null);
+      const { client: watcher } = await t.connect('admin', 'secret');
+      await watcher.subscribe(['$SYS/#']);
+      const { client: fromEnv, accepted } = await t.connect('fromenv', 'envpass');
+      assert.equal(accepted, true);
+
+      await t.apply('v1', [
+        entry('everywhere', ['pw'], ['meshcore/+/+/status']),
+        entry('mixed', ['pw'], ['meshcore/+/+/status', 'meshcore/{SEA,PDX}/+/packets'], { role: 3 }),
+        entry('denied', ['pw'], ['#'], { deny: ['meshcore/+/+/raw', 'meshcore/LAX/#'] }),
+        entry('nothing', ['pw'], []),
+      ]);
+      await fromEnv.onClose;
+      assert.equal((await t.connect('fromenv', 'envpass')).accepted, false);
+      assert.equal((await t.connect('everywhere', 'wrong')).accepted, false);
+
+      const names = ['everywhere', 'mixed', 'denied', 'nothing'];
+      const subscribers: Record<string, TestMqttClient> = {};
+      for (const name of names) {
+        const login = await t.connect(name, 'pw');
+        assert.equal(login.accepted, true, name);
+        assert.equal((await login.client.subscribe(['#', '$SYS/#']))[0], name === 'nothing' ? 128 : 0);
+        subscribers[name] = login.client;
+      }
+      // Only the filters that could not deliver anything are refused, and nobody is disconnected
+      assert.deepEqual(await subscribers.mixed.subscribe(['meshcore/+/+/raw', 'meshcore/+/+/packets', 'meshcore/LAX/+/packets'], 2), [128, 0, 128]);
+      assert.deepEqual(await subscribers.denied.subscribe(['meshcore/+/+/raw', 'meshcore/LAX/#', 'meshcore/LAX/+/raw', 'meshcore/+/+/status'], 2), [128, 128, 128, 0]);
+      for (const name of names) assert.equal(subscribers[name].closed, false, name);
+      await t.admin.subscribe(['meshcore/#'], 2);
+
+      const k = makeKeypair();
+      const { client: pub } = await t.connect(`v1_${k.pubHex}`, k.makeToken(), '203.0.113.5');
+      const topics = ['LAX', 'SEA'].flatMap(region => ['raw', 'packets', 'status'].map(kind => `${region}/${kind}`));
+      for (const topic of topics) {
+        const [region, kind] = topic.split('/');
+        pub.send(mqttPublish(`meshcore/${region}/${k.pubHex}/${kind}`, JSON.stringify({ origin_id: k.pubHex, SNR: 9 })));
+      }
+      await t.admin.nextPublish(m => m.topic === `meshcore/SEA/${k.pubHex}/status`);
+      await new Promise(resolve => setTimeout(resolve, 200));
+
+      const received = (name: string) => subscribers[name].takePublishes().map(m => m.topic.replace(/^meshcore\/|[0-9A-F]{64}\//g, '')).sort();
+      const mixed = subscribers.mixed.takePublishes();
+      assert.deepEqual(mixed.map(m => m.topic.split('/').filter((_, i) => i % 2).join('/')).sort(), ['LAX/status', 'SEA/packets', 'SEA/status']);
+      assert.ok(mixed.filter(m => m.topic.endsWith('/packets')).every(m => !('SNR' in JSON.parse(m.payload))));
+      assert.deepEqual(received('everywhere'), ['LAX/status', 'SEA/status']);
+      assert.deepEqual(received('denied'), ['SEA/packets', 'SEA/status']);
+      assert.deepEqual(received('nothing'), []);
+      assert.ok(watcher.takePublishes().every(m => m.topic !== SET));
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it('keeps connections whose password is still listed, and drops the others', async () => {
+    const t = await setUp();
+    try {
+      await t.apply('v1', [entry('app', ['old'], ['#'], { maxConnections: 3 }), entry('other', ['pw'], ['#'])]);
+      const { client: old } = await t.connect('app', 'old');
+      const { client: other } = await t.connect('other', 'pw');
+
+      // Both passwords work, and hashing again with another salt does not matter
+      await t.apply('v2', [entry('app', ['new', 'old'], ['#'], { maxConnections: 3 }), entry('other', ['pw'], ['#'])]);
+      const { client: fresh, accepted } = await t.connect('app', 'new');
+      const { client: newest } = await t.connect('app', 'new');
+      assert.equal(accepted, true);
+      assert.equal(old.closed, false);
+
+      await t.apply('v3', [entry('app', ['new'], ['#'], { maxConnections: 1 }), entry('other', [], ['#'])]);
+      await Promise.all([old.onClose, other.onClose, newest.onClose]);
+      assert.equal(fresh.closed, false);
+      assert.equal((await t.connect('app', 'old')).accepted, false);
+
+      // A subscriber that is turned off may keep trying without its address getting blocked
+      for (let i = 0; i < 12; i++) assert.equal((await t.connect('other', 'pw', '203.0.113.9')).accepted, false);
+      const k = makeKeypair();
+      assert.equal((await t.connect(`v1_${k.pubHex}`, k.makeToken(), '203.0.113.9')).accepted, true);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it('refuses a bad list as a whole, and lists that are not from an admin', async () => {
+    const t = await setUp();
+    try {
+      await t.apply('good', [entry('app', ['pw'], ['#'])]);
+      const { client: app } = await t.connect('app', 'pw');
+
+      const { passwords } = entry('secret', ['pw'], []);
+      t.send('bad', [entry('fine', ['pw'], ['#']), { ...entry('boss', [], ['#']), passwords, role: 1 }]);
+      const refused = await t.stats(list => Boolean(list.error));
+      assert.deepEqual(refused.list, { version: 'good', error: 'List refused: subscriber 2: role must be 2 or 3' });
+      t.send('bad', [entry('admin', ['pw'], ['#'])]);
+      await t.stats(list => list.version === 'good' && list.error === 'List refused: admin is an admin');
+      t.admin.send(mqttPublish(SET, `${passwords[0]} {`));
+      const before = await t.stats(list => list.version === 'good' && list.error === 'List refused: not valid JSON');
+      assert.ok(!t.broker.logs.join('').includes(passwords[0].split(':')[1]));
+      assert.equal(app.closed, false);
+
+      // Anyone else who tries it loses the session, and the list stays
+      const connected = (snapshot: any) => snapshot.connections.some((c: any) => c.username === 'app');
+      assert.ok(connected(before));
+      app.send(mqttPublish(SET, JSON.stringify({ version: 'mine', subscribers: [] })));
+      assert.equal((await t.stats((_, snapshot) => !connected(snapshot))).list.version, 'good');
+      assert.equal((await t.connect('app', 'pw')).accepted, true);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it('keeps the list for the next start, and an empty message goes back to SUBSCRIBER_N', async () => {
+    const path = join(dir, 'kept.json');
+    let t = await setUp({ SUBSCRIBERS_PATH: path });
+    try {
+      await t.apply('v7', [entry('app', ['pw'], ['#'])]);
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+      assert.ok(!existsSync(`${path}.tmp`) && !readFileSync(path, 'utf8').includes('"pw"'));
+    } finally {
+      await t.stop();
+    }
+
+    t = await setUp({ SUBSCRIBERS_PATH: path });
+    try {
+      assert.equal((await t.stats(() => true)).list.version, 'v7');
+      const { client: app, accepted } = await t.connect('app', 'pw');
+      assert.equal(accepted, true);
+      assert.equal((await t.connect('fromenv', 'envpass')).accepted, false);
+
+      t.admin.send(mqttPublish(SET, ''));
+      assert.equal((await t.stats(l => l.version === null)).list.error, undefined);
+      await app.onClose;
+      assert.equal((await t.connect('fromenv', 'envpass')).accepted, true);
+      assert.ok(!existsSync(path));
+    } finally {
+      await t.stop();
+    }
+
+    writeFileSync(path, '{"version":"v8","subscr');
+    t = await setUp({ SUBSCRIBERS_PATH: path });
+    try {
+      const { list } = await t.stats(() => true);
+      assert.equal(list.version, null);
+      assert.match(list.error, /Could not load .*not valid JSON/);
+      assert.equal((await t.connect('fromenv', 'envpass')).accepted, true);
+    } finally {
+      await t.stop();
     }
   });
 });

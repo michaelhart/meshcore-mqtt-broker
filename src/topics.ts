@@ -4,6 +4,7 @@ export const MAX_TOPIC_LENGTH = 256;
 export const MAX_TOPIC_LEVELS = 8;
 export const MAX_SUBSCRIPTIONS = 200;
 export const MAX_PUBLISHER_SUBSCRIPTIONS = 4;
+const MAX_TOPIC_RULE_LENGTH = 1024;
 
 export const ALLOWED_PUBLISHER_SUBTOPICS = new Set([
   'packets',
@@ -55,6 +56,47 @@ export function validateLocation(raw: string): { location: string; error?: undef
     return { error: 'Location must be a valid IATA international airport code or "test"' };
   }
   return { location: raw };
+}
+
+/** A topic filter by level, where a level can also be a set of values */
+export type TopicRule = (string | ReadonlySet<string>)[];
+
+/** Parse a topic filter such as meshcore/{SEA,PDX}/+/packets. Throws if it is not valid. */
+export function parseTopicRule(text: string): TopicRule {
+  const invalid = new Error(`invalid topic ${JSON.stringify(text.slice(0, 80))}`);
+  if (text.length > MAX_TOPIC_RULE_LENGTH || hasControlChars(text)) throw invalid;
+  return text.split('/').map((level, index, levels) => {
+    if (level === '+' || (level === '#' && index === levels.length - 1)) return level;
+    const values = /^\{.*\}$/.test(level) ? level.slice(1, -1).split(',') : [level];
+    if (!values.every(value => /^[^+#{},\s]+$/.test(value))) throw invalid;
+    return values.length === 1 ? values[0] : new Set(values);
+  });
+}
+
+/**
+ * MQTT topic filter match ('+' is one level, '#' is the rest). Given a filter instead of a
+ * topic, whether the rule matches everything that filter does.
+ */
+export function topicMatches(rule: TopicRule, topic: string[]): boolean {
+  for (let i = 0; i < rule.length; i++) {
+    const level = rule[i];
+    if (level === '#') return true;
+    if (i >= topic.length || topic[i] === '#') return false;
+    if (level !== '+' && (typeof level === 'string' ? level !== topic[i] : !level.has(topic[i]))) return false;
+  }
+  return rule.length === topic.length;
+}
+
+/** Whether any topic can match both a rule and a filter, given as its levels */
+export function topicsOverlap(rule: TopicRule, filter: string[]): boolean {
+  for (let i = 0; i < Math.min(rule.length, filter.length); i++) {
+    const level = rule[i];
+    if (level === '#' || filter[i] === '#') return true;
+    if (level === '+' || filter[i] === '+') continue;
+    if (typeof level === 'string' ? level !== filter[i] : !level.has(filter[i])) return false;
+  }
+  // The longer one may only have a '#' left, which also matches nothing
+  return (rule[filter.length] ?? '#') === '#' && (filter[rule.length] ?? '#') === '#';
 }
 
 /**
