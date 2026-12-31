@@ -43,6 +43,8 @@ export function loadMqttConfig() {
     maxIatAheadSeconds: optionalInteger('AUTH_MAX_IAT_AHEAD_SECONDS', 0),
     // Disconnect connected publisher sessions once their login token exp has passed (default: false)
     disconnectExpiredSessions: process.env.DISCONNECT_EXPIRED_SESSIONS === 'true',
+    // On SIGUSR2, when another broker takes over: the clients leave one after the other over this many seconds, so that they do not all connect again at once
+    handOverSeconds: optionalInteger('HAND_OVER_SECONDS', 100),
   };
 }
 

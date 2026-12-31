@@ -1053,25 +1053,66 @@ const subscriberStats = setInterval(publishSubscriberStats, SUBSCRIBER_STATS_INT
 
 // Graceful shutdown
 let shuttingDown = false;
+function closeForShutdown(stream: WebSocketStream): void {
+  // Publishers are about to reconnect, so do not announce them all as offline
+  if (stream.client) stream.client.will = null;
+  stream.closeReason ||= 'broker shutting down';
+  stream.closeDelayMs = 0;
+  stream.destroy();
+}
+
 function shutdown(): void {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log('\n[SHUTDOWN] Closing MQTT broker...');
+  clearInterval(handOver);
   clearInterval(maintenance);
   clearInterval(subscriberStats);
   clearTimeout(subscriberStatsTimer);
   blocklist.stop();
-  httpServer.close();
   abuseDetector.shutdown();
-  for (const stream of streams) {
-    // Publishers are about to reconnect, so do not announce them all as offline
-    if (stream.client) stream.client.will = null;
-    stream.closeReason ||= 'broker shutting down';
-    stream.closeDelayMs = 0;
-    stream.destroy();
-  }
+  if (httpServer.listening) httpServer.close();
+  for (const stream of streams) closeForShutdown(stream);
   console.log('[SHUTDOWN] Broker closed');
   setTimeout(() => process.exit(0), 500);
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+let handOver: NodeJS.Timeout | undefined;
+let handingOver = false;
+/**
+ * SIGUSR2: another broker takes over. Nobody new gets in, publishers leave evenly over HAND_OVER_SECONDS, subscribers at the end, as they need to hear
+ * the publishers that are still here. The program stays, empty, until SIGTERM. A second SIGUSR2 takes it back: whoever is still here stays, and it listens again.
+ * A signal of its own, so that an ordinary stop is as quick as ever.
+ */
+function toggleHandOver(): void {
+  if (shuttingDown) return;
+  if (handingOver) {
+    clearInterval(handOver);
+    handingOver = false;
+    httpServer.listen(WS_PORT, HOST);
+    console.log(`[HAND-OVER] Taken back, ${streams.size} clients stayed`);
+    return;
+  }
+  handingOver = true;
+  httpServer.close();
+  const isSubscriber = (stream: WebSocketStream) => (stream.client as BrokerClient | undefined)?.session?.type === ClientType.SUBSCRIBER;
+  const leaving = [...streams].filter(stream => !isSubscriber(stream));
+  const total = leaving.length;
+  const startedAt = Date.now();
+  console.log(`[HAND-OVER] ${total} publishers leave over ${mqttConfig.handOverSeconds}s`);
+  handOver = setInterval(() => {
+    const elapsed = (Date.now() - startedAt) / (mqttConfig.handOverSeconds * 1000);
+    // How many may still be here by now; those that left by themselves count as well
+    const due = Math.min(total, Math.ceil(total * elapsed)) - (total - leaving.length);
+    for (const stream of leaving.splice(0, Math.max(0, due))) {
+      if (streams.has(stream)) closeForShutdown(stream);
+    }
+    if (elapsed < 1) return;
+    clearInterval(handOver);
+    for (const stream of streams) closeForShutdown(stream);
+    console.log('[HAND-OVER] Everybody has left');
+  }, 100);
+}
+process.on('SIGUSR2', toggleHandOver);
