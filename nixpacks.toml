@@ -1,3 +1,12 @@
+# Pin the Nix package snapshot so Node 22 comes from nixos-26.05 (22.23.5 at this commit), the same
+# snapshot as the ingestor. The release tool (media-dash, runner/remote_dispatch.py) builds on the image
+# that is live, and puts this Node into it when the pin changes.
+[variables]
+NIXPACKS_NODE_VERSION = "22"
+
+[phases.setup]
+nixpkgsArchive = "94c3211b0ee8ba969a3f12eb4aff8ba0f72971dd"
+
 # Run node directly, so the container's stop signal reaches the broker and it can save its state
 [start]
 cmd = "node dist/server.js"
