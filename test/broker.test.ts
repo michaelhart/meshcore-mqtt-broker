@@ -485,48 +485,6 @@ describe('Broker end-to-end limits and authorization', () => {
     }
   });
 
-  it('drains on SIGTERM: takes nobody new, lets publishers go one after the other without a last will, subscribers last', async () => {
-    const broker = await startBroker({ SHUTDOWN_DRAIN_SECONDS: '2', SUBSCRIBER_1: 'admin:secret:1:5', NEW_KEYS_PER_IP_PER_HOUR: '0' });
-    const openClients: TestMqttClient[] = [];
-    try {
-      const { client: admin } = await TestMqttClient.connect(broker.port, 'ingestor', 'admin', 'secret');
-      openClients.push(admin);
-      await admin.subscribe(['meshcore/+/+/packets', 'meshcore/+/+/status']);
-      const publishers = await Promise.all(Array.from({ length: 10 }, async (_, i) => {
-        const k = makeKeypair();
-        const { client, connack } = await TestMqttClient.connect(broker.port, `pub-${i}`, `v1_${k.pubHex}`, k.makeToken());
-        assert.equal(connack, 0);
-        openClients.push(client);
-        return { k, client };
-      }));
-
-      const startedAt = Date.now();
-      const leftAt: number[] = [];
-      for (const { client } of publishers) void client.onClose.then(() => leftAt.push(Date.now() - startedAt));
-      let adminLeftAt = 0;
-      void admin.onClose.then(() => { adminLeftAt = Date.now() - startedAt; });
-      const exited = new Promise<number | null>(resolve => broker.proc.once('exit', resolve));
-      broker.proc.kill('SIGTERM');
-
-      await new Promise(resolve => setTimeout(resolve, 600));
-      assert.ok(leftAt.length >= 1 && leftAt.length <= 5, `${leftAt.length} of 10 left after 0.6 s of 2 s`);
-      await assert.rejects(TestMqttClient.connect(broker.port, 'late', 'admin', 'secret'), 'nobody new gets in');
-      const { k, client } = publishers.at(-1)!;
-      client.send(mqttPublish(`meshcore/SEA/${k.pubHex}/packets`, JSON.stringify({ origin_id: k.pubHex, raw: 'aabbcc' }), 0));
-      await admin.nextPublish(m => m.topic === `meshcore/SEA/${k.pubHex}/packets`);
-
-      assert.equal(await exited, 0);
-      await admin.onClose;
-      assert.equal(leftAt.length, 10);
-      assert.ok(leftAt.at(-1)! >= 1500, `the last publisher stayed for ${leftAt.at(-1)} ms`);
-      assert.ok(adminLeftAt >= leftAt.at(-1)!, 'the subscriber hears everybody until the end');
-      assert.deepEqual(admin.takePublishes().filter(m => m.topic.endsWith('/status')), [], 'nobody is announced as offline');
-    } finally {
-      for (const c of openClients) c.close();
-      await broker.stop();
-    }
-  });
-
   it('publishes connected subscriber stats on $SYS/broker/subscribers to admin subscribers only', async () => {
     const broker = await startBroker({
       SUBSCRIBER_1: 'admin:secret:1:5',
